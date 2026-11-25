@@ -767,7 +767,8 @@ class VectorPool {
     size_t block_bytes = (1ULL << size_class) * sizeof(T);
     size_t num_blocks = SLAB_SIZE / block_bytes;
     if (num_blocks == 0) num_blocks = 1;
-    char* slab = new char[num_blocks * block_bytes];
+    // 32-byte aligned so a 32-byte Pattern never straddles a cache line.
+    char* slab = new (std::align_val_t(32)) char[num_blocks * block_bytes];
     char*& head = free_lists[size_class];
     for (size_t i = 0; i < num_blocks; ++i) {
       char* block = slab + i * block_bytes;
@@ -853,17 +854,80 @@ class Vector {
   char* items = nullptr;
 };
 
+struct Pattern;
+
+// 80+% of patterns have no subpatterns, so a 12-byte Vector embedded in every one of them is
+// mostly dead weight. The lists live here instead and a pattern holds a 4-byte handle, 0 for
+// none. That keeps Pattern at 32 bytes: two to a cache line and never straddling one, where 40
+// bytes straddles on half of all patterns.
+class ChildPool {
+ public:
+  // Chunked, so a list's address never moves: Update() holds references to a child list while
+  // recursing, and recursion can acquire another handle.
+  static const uint32_t CHUNK = 1 << 12;
+
+  static uint32_t Acquire() {
+    if (count >= capacity) AddChunk();
+    new (At(count)) Vector<Pattern>();
+    return count++;
+  }
+  static Vector<Pattern>& Get(uint32_t handle) { return *At(handle); }
+  static const Vector<Pattern>& Empty() {
+    static const Vector<Pattern> empty;  // not in the pool: Reset() can run before any chunk
+    return empty;
+  }
+  static void Reset() {
+    for (uint32_t i = 1; i < count; ++i) At(i)->clear();
+    count = capacity ? 1 : 0;
+  }
+
+ private:
+  static Vector<Pattern>* At(uint32_t i) { return &chunks[i / CHUNK][i % CHUNK]; }
+
+  static void AddChunk() {
+    CHECK(num_chunks < MAX_CHUNKS);
+    chunks[num_chunks++] = static_cast<Vector<Pattern>*>(
+        aligned_alloc(32, (CHUNK * sizeof(Vector<Pattern>) + 31) & ~size_t{31}));
+    CHECK(chunks[num_chunks - 1] != nullptr);
+    capacity += CHUNK;
+    if (count == 0) {
+      new (At(0)) Vector<Pattern>();  // handle 0 is unused
+      count = 1;
+    }
+  }
+  static const int MAX_CHUNKS = 4096;
+  static Vector<Pattern>* chunks[MAX_CHUNKS];
+  static int num_chunks;
+  static uint32_t count, capacity;
+};
+Vector<Pattern>* ChildPool::chunks[ChildPool::MAX_CHUNKS];
+int ChildPool::num_chunks = 0;
+uint32_t ChildPool::count = 0, ChildPool::capacity = 0;
+
 struct Pattern {
   RelativeHands hands;
   Bounds bounds;
   uint16_t order;
-  Vector<Pattern> patterns;
+  uint32_t child;  // index into ChildPool, 0 for no subpatterns
 #ifdef _DEBUG
   mutable uint16_t hits, cuts;
 #endif
 
+  const Vector<Pattern>& Children() const {
+    return child ? ChildPool::Get(child) : ChildPool::Empty();
+  }
+  // The list to add to, created on first use.
+  Vector<Pattern>& MutableChildren() {
+    if (!child) child = ChildPool::Acquire();
+    return ChildPool::Get(child);
+  }
+  void DropChildren() {
+    if (child) ChildPool::Get(child).clear();
+    child = 0;
+  }
+
   Pattern(const RelativeHands& hands = RelativeHands(), Bounds bounds = Bounds())
-      : hands(hands), bounds(bounds), order(hands.Size()) {
+      : hands(hands), bounds(bounds), order(hands.Size()), child(0) {
     STATS(hits = cuts = 0);
   }
 
@@ -871,14 +935,14 @@ struct Pattern {
   // owns are overwritten, not freed.
   void MoveFrom(Pattern& p) {
     memcpy((void*)this, (void*)&p, sizeof(Pattern));
-    new (&p.patterns) Vector<Pattern>();
+    p.child = 0;
   }
 
   void swap(Pattern& p) {
     std::swap(hands, p.hands);
     std::swap(bounds, p.bounds);
     std::swap(order, p.order);
-    patterns.swap(p.patterns);
+    std::swap(child, p.child);
     STATS(std::swap(hits, p.hits));
     STATS(std::swap(cuts, p.cuts));
   }
@@ -896,8 +960,8 @@ struct Pattern {
         STATS(++pattern.cuts);
         return &pattern;
       }
-      if (pattern.patterns.size() == 0) continue;
-      if (auto* best = Lookup(pattern.patterns, low, high, beta)) return best;
+      if (pattern.child == 0) continue;
+      if (auto* best = Lookup(ChildPool::Get(pattern.child), low, high, beta)) return best;
     }
     return nullptr;
   }
@@ -915,7 +979,8 @@ struct Pattern {
         STATS(++pattern.cuts);
         return &pattern;
       }
-      if (auto* best = Lookup(pattern.patterns, low, high, beta)) return best;
+      if (pattern.child == 0) continue;
+      if (auto* best = Lookup(ChildPool::Get(pattern.child), low, high, beta)) return best;
     }
     return nullptr;
   }
@@ -935,7 +1000,7 @@ struct Pattern {
       if (new_hands.Equals(pattern.hands))
         pattern.bounds = pattern.bounds.Intersect(new_bounds);
       else
-        Update(pattern.patterns, new_pattern);
+        Update(pattern.MutableChildren(), new_pattern);
       return;
     }
     // Adopt more specific patterns, dropping those with no tighter bounds but
@@ -948,14 +1013,14 @@ struct Pattern {
         if (kept != i) patterns[kept].MoveFrom(pattern);
         ++kept;
       } else if (pattern.bounds.Include(new_bounds)) {
-        sorted &= pattern.patterns.size() == 0;
-        Append(new_pattern.patterns, pattern.patterns);
-        pattern.patterns.clear();
+        sorted &= pattern.child == 0;
+        if (pattern.child) Append(new_pattern.MutableChildren(), ChildPool::Get(pattern.child));
+        pattern.DropChildren();
       } else {
-        Append(new_pattern.patterns, pattern);
+        Append(new_pattern.MutableChildren(), pattern);
       }
     }
-    if (!sorted) Sort(new_pattern.patterns);
+    if (!sorted && new_pattern.child) Sort(ChildPool::Get(new_pattern.child));
     // Shift the kept patterns one slot back and put the new pattern at pos.
     // Slot kept owns nothing, so it can be overwritten byte-wise like the relocation in
     // Vector::Reserve().
@@ -988,7 +1053,8 @@ struct Pattern {
 
   int Size() const {
     int sum = 1;
-    for (size_t i = 0; i < patterns.size(); ++i) sum += patterns[i].Size();
+    const auto& kids = Children();
+    for (size_t i = 0; i < kids.size(); ++i) sum += kids[i].Size();
     return sum;
   }
 
@@ -1000,9 +1066,13 @@ struct Pattern {
       STATS(printf(" hits %d cuts %d", hits, cuts));
       puts(level > 1 && bounds.Include(parent_bounds) ? " dup" : "");
     }
-    for (size_t i = 0; i < patterns.size(); ++i) patterns[i].Show(shape, level + 1, bounds);
+    const auto& kids = Children();
+    for (size_t i = 0; i < kids.size(); ++i) kids[i].Show(shape, level + 1, bounds);
   }
 };
+#ifndef _DEBUG
+static_assert(sizeof(Pattern) == 32, "two to a cache line");
+#endif
 
 // A cache line each, so that a lookup reads one line: the hash and the seat's patterns.
 struct alignas(64) ShapeEntry {
@@ -2761,6 +2831,7 @@ bool cached_discard_suit_bottom = false;
 
 void ClearCaches() {
   common_bounds_cache.Reset();
+  ChildPool::Reset();
   cutoff_cache.Reset();
   cached_trump = -1;
 }
