@@ -796,16 +796,21 @@ class Vector {
   }
 
   void resize(size_t new_size) {
-    if (capacity < new_size) {
-      int size_class = new_size <= 1 ? 0 : 32 - __builtin_clz((unsigned)new_size - 1);
-      char* new_items = VectorPool<T>::Allocate(size_class);
-      memcpy(new_items, items, count * sizeof(T));
-      if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
-      items = new_items;
-      capacity = 1 << size_class;
-    }
+    if (capacity < new_size) Reserve(new_size);
     memset(items + count * sizeof(T), 0, (new_size - count) * sizeof(T));
     count = new_size;
+  }
+
+  // Adds an item that the caller must overwrite: it isn't zero-filled.
+  void push_back_uninitialized() {
+    if (capacity == count) Reserve(size_t(count) + 1);
+    ++count;
+  }
+
+  // Moves the items in [pos, end) up by one; item `end` must not own anything.
+  void ShiftUp(size_t pos, size_t end) {
+    for (size_t i = end; i > pos; --i)
+      memcpy(items + i * sizeof(T), items + (i - 1) * sizeof(T), sizeof(T));
   }
 
   size_t size() const { return count; }
@@ -819,6 +824,21 @@ class Vector {
   void pop_back() {
     back().~T();
     --count;
+  }
+
+  void Reserve(size_t new_size) {
+    int size_class = new_size <= 1 ? 0 : 32 - __builtin_clz((unsigned)new_size - 1);
+    char* new_items = VectorPool<T>::Allocate(size_class);
+    // Most vectors are short: fixed-size memcpy()s inline to a few moves, while a
+    // variable-size one is a libc call.
+    if (count <= 8)
+      for (size_t i = 0; i < count; ++i)
+        memcpy(new_items + i * sizeof(T), items + i * sizeof(T), sizeof(T));
+    else
+      memcpy(new_items, items, count * sizeof(T));
+    if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
+    items = new_items;
+    capacity = 1 << size_class;
   }
 
   void swap(Vector<T>& v) {
@@ -937,9 +957,10 @@ struct Pattern {
     }
     if (!sorted) Sort(new_pattern.patterns);
     // Shift the kept patterns one slot back and put the new pattern at pos.
-    // Slot kept owns nothing, so memmove is safe like the relocation in Vector::resize().
-    if (kept == n) patterns.resize(n + 1);
-    memmove((void*)&patterns[pos + 1], (void*)&patterns[pos], (kept - pos) * sizeof(Pattern));
+    // Slot kept owns nothing, so it can be overwritten byte-wise like the relocation in
+    // Vector::Reserve().
+    if (kept == n) patterns.push_back_uninitialized();
+    patterns.ShiftUp(pos, kept);
     patterns[pos].MoveFrom(new_pattern);
     while (patterns.size() > kept + 1) patterns.pop_back();
   }
@@ -951,7 +972,7 @@ struct Pattern {
   }
 
   static void Append(Vector<Pattern>& patterns, Pattern& new_pattern) {
-    patterns.resize(patterns.size() + 1);
+    patterns.push_back_uninitialized();
     patterns.back().MoveFrom(new_pattern);
   }
 
@@ -983,7 +1004,8 @@ struct Pattern {
   }
 };
 
-struct ShapeEntry {
+// A cache line each, so that a lookup reads one line: the hash and the seat's patterns.
+struct alignas(64) ShapeEntry {
   uint64_t hash;
   Vector<Pattern> patterns[NUM_SEATS];
 #ifdef _DEBUG
@@ -1027,6 +1049,8 @@ struct ShapeEntry {
 #endif
   }
 };
+
+static_assert(sizeof(ShapeEntry) == 64 && alignof(ShapeEntry) == 64, "one cache line");
 
 struct CutoffEntry {
   // Using 32-bit instead of 64-bit hash is safe because cut-off cards are
@@ -1208,7 +1232,7 @@ class Play {
 
     if (remaining_tricks == 1) return CollectLastTrick();
 
-    trick->all_cards = hands.all_cards();
+    ComputeAllCards();
     ComputeShape();
     trick->ComputeRelativeHands(hands);
 
@@ -1410,7 +1434,7 @@ class Play {
     const int remaining_tricks = hands.num_tricks();
     if (ns_tricks_won >= beta) return ns_tricks_won;
     if (ns_tricks_won + remaining_tricks < beta) return ns_tricks_won + remaining_tricks;
-    trick->all_cards = hands.all_cards();
+    ComputeAllCards();
     ComputeShape();
     trick->ComputeRelativeHands(hands);
     if (auto* shape_entry =
@@ -1840,14 +1864,30 @@ class Play {
     char ordered_cards[TOTAL_TRICKS];
   };
 
+  // The cards in play at a trick start: those of the previous trick start less its four cards
+  // (reading all four hands right after a card was put back stalls on store forwarding).
+  void ComputeAllCards() const {
+    if (depth == 0) {
+      trick->all_cards = hands.all_cards();
+    } else {
+      Cards cards = (trick - 1)->all_cards;
+      cards.Remove((this - 4)->card_played);
+      cards.Remove((this - 3)->card_played);
+      cards.Remove((this - 2)->card_played);
+      cards.Remove((this - 1)->card_played);
+      trick->all_cards = cards;
+      CHECK(trick->all_cards == hands.all_cards());
+    }
+  }
+
   void ComputeShape() const {
     if (depth == 0) {
       trick->shape = Shape(hands);
     } else {
-      trick->shape = (trick - 1)->shape;
-      trick->shape.PlayCards(plays[depth - 4].seat_to_play, plays[depth - 4].card_played,
-                             plays[depth - 3].card_played, plays[depth - 2].card_played,
-                             plays[depth - 1].card_played);
+      Shape shape = (trick - 1)->shape;
+      shape.PlayCards((this - 4)->seat_to_play, (this - 4)->card_played, (this - 3)->card_played,
+                      (this - 2)->card_played, (this - 1)->card_played);
+      trick->shape = shape;
       CHECK(trick->shape == Shape(hands));
     }
   }
@@ -2783,7 +2823,7 @@ class PlaySequence {
           play.ns_tricks_won = play.PreviousPlay().ns_tricks_won + play.PreviousPlay().NsWon();
           play.seat_to_play = play.PreviousPlay().WinningSeat();
         }
-        play.trick->all_cards = play.hands.all_cards();
+        play.ComputeAllCards();
         play.ComputeShape();
         play.trick->ComputeRelativeHands(play.hands);
       } else {
