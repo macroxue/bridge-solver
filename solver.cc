@@ -6,6 +6,7 @@
 #include <arm_neon.h>
 #endif
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -548,9 +549,28 @@ class RelativeHands {
 
   // Whether every card here is in the same seat's hand in a position, which has every card
   // and comes as its two bit planes.
-  bool Matches(uint64_t position_low, uint64_t position_high) const {
-    return (((low ^ position_low) | (high ^ position_high)) & cards) == 0;
+#ifdef __SSE4_1__
+  // The position's two bit planes (low, high) as one vector: a single load.
+  __m128i Planes() const {
+    static_assert(offsetof(RelativeHands, low) == 0 && offsetof(RelativeHands, high) == 8);
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(this));
   }
+
+  // Whether every card here is in the same seat's hand in a position given by Planes().
+  // ptest ands its operands and ors every bit of the result into ZF, so the horizontal or
+  // of the two planes comes free.
+  bool Matches(__m128i position) const {
+    return _mm_testz_si128(_mm_xor_si128(Planes(), position), _mm_set1_epi64x(int64_t(cards)));
+  }
+#else
+  struct Position { uint64_t low, high; };
+  Position Planes() const { return {low, high}; }
+
+  // Whether every card here is in the same seat's hand in a position given by Planes().
+  bool Matches(Position position) const {
+    return (((low ^ position.low) | (high ^ position.high)) & cards) == 0;
+  }
+#endif
   uint64_t Low() const { return low; }
   uint64_t High() const { return high; }
 
@@ -816,6 +836,9 @@ class Vector {
 
   size_t size() const { return count; }
 
+  T* data() { return reinterpret_cast<T*>(items); }
+  const T* data() const { return reinterpret_cast<const T*>(items); }
+
   T& operator[](size_t i) { return reinterpret_cast<T*>(items)[i]; }
   const T& operator[](size_t i) const { return reinterpret_cast<T*>(items)[i]; }
 
@@ -947,42 +970,43 @@ struct Pattern {
     STATS(std::swap(cuts, p.cuts));
   }
 
+#ifdef __SSE4_1__
+  using Position = __m128i;
+#else
+  using Position = RelativeHands::Position;
+#endif
+
   // Lookup() below with the scan of `patterns` itself inlined into the caller.
   __attribute__((always_inline)) static const Pattern* Lookup(const Vector<Pattern>& patterns,
                                                               const RelativeHands& hands,
                                                               int beta) {
-    const uint64_t low = hands.Low(), high = hands.High();
-    for (size_t i = 0, size = patterns.size(); i < size; ++i) {
-      auto& pattern = patterns[i];
-      if (!pattern.hands.Matches(low, high)) continue;
-      STATS(++pattern.hits);
-      if (pattern.bounds.Cutoff(beta)) {
-        STATS(++pattern.cuts);
-        return &pattern;
+    return Scan(patterns, hands.Planes(), beta);
+  }
+
+  // The scan of a pattern list, walking a pointer: every step is one addition, where indexing
+  // recomputed the byte offset from the index.
+  __attribute__((always_inline)) static const Pattern* Scan(const Vector<Pattern>& patterns,
+                                                            Position position, int beta) {
+    const Pattern* p = patterns.data();
+    const Pattern* const end = p + patterns.size();
+    for (; p < end; ++p) {
+      if (!p->hands.Matches(position)) continue;
+      STATS(++p->hits);
+      if (p->bounds.Cutoff(beta)) {
+        STATS(++p->cuts);
+        return p;
       }
-      if (pattern.child == 0) continue;
-      if (auto* best = Lookup(ChildPool::Get(pattern.child), low, high, beta)) return best;
+      if (p->child == 0) continue;
+      if (auto* best = Lookup(ChildPool::Get(p->child), position, beta)) return best;
     }
     return nullptr;
   }
 
   // The first pattern, going down into the subpatterns of each pattern before the next one,
-  // that has the position's cards and bounds deciding `beta`. The position comes as its two
-  // bit planes so that they stay in registers.
+  // that has the position's cards and bounds deciding `beta`. The position stays in a register.
   __attribute__((noinline)) static const Pattern* Lookup(const Vector<Pattern>& patterns,
-                                                         uint64_t low, uint64_t high, int beta) {
-    for (size_t i = 0, size = patterns.size(); i < size; ++i) {
-      auto& pattern = patterns[i];
-      if (!pattern.hands.Matches(low, high)) continue;
-      STATS(++pattern.hits);
-      if (pattern.bounds.Cutoff(beta)) {
-        STATS(++pattern.cuts);
-        return &pattern;
-      }
-      if (pattern.child == 0) continue;
-      if (auto* best = Lookup(ChildPool::Get(pattern.child), low, high, beta)) return best;
-    }
-    return nullptr;
+                                                         Position position, int beta) {
+    return Scan(patterns, position, beta);
   }
 
   // Patterns are sorted by order, most generic first.
