@@ -40,11 +40,11 @@ The output looks like below.
                           ♠ KJT987 ♥ K5 ♦ 7 ♣ AQJ8
   ♠ 3 ♥ J9764 ♦ Q642 ♣ KT2                       ♠ Q64 ♥ QT8 ♦ KJ953 ♣ 94
                           ♠ A52 ♥ A32 ♦ AT8 ♣ 7653
-N 13 13  0  0  0.00 s   5.3 M
-S 13 13  0  0  0.01 s   5.3 M
-H  7  7  6  5  0.07 s   7.9 M
-D  6  6  6  6  0.09 s   7.9 M
-C 13 13  0  0  0.09 s   7.9 M
+N 13 13  0  0  0.00 s   3.5 M
+S 13 13  0  0  0.00 s   3.5 M
+H  7  7  6  5  0.04 s   3.5 M
+D  6  6  6  6  0.05 s   3.5 M
+C 13 13  0  0  0.05 s   3.5 M
 ```
 Each line after the deal shows the strain to play, the number of tricks when
 South/North/West/East declares respectively, the cumulative time and the peak
@@ -101,11 +101,11 @@ where [STRAIN] is one of {N, S, H, D, C}.
 Solving a single deal with one thread per strain can be done with `xargs`:
 ```
 echo N S H D C | xargs -n1 -P5 ./solver -if deals/freak/deal.0 -m0 -t
-D 11 11  2  2  0.05 s   6.3 M
-S  8  8  5  5  0.24 s  20.1 M
-H  8  8  5  5  0.69 s  42.3 M
-C  6  6  7  6  1.14 s  60.6 M
-N  7  7  6  5  2.67 s 142.5 M
+D 11 11  2  2  0.05 s   4.6 M
+S  8  8  5  5  0.23 s  16.4 M
+H  8  8  5  5  0.68 s  34.5 M
+C  6  6  7  6  1.16 s  49.5 M
+N  7  7  6  5  2.70 s 118.1 M
 ```
 
 To get the strains sorted, pipe the previous command to
@@ -193,11 +193,11 @@ according to double-dummy results of the shuffles.
                           ♥ 87
                           ♦ A53
                        10 ♣ 73
-N  9  9  3  3  0.01 s   6.0 M
-S 10  9  3  3  0.03 s   6.3 M
-H  4  4  8  8  0.05 s   6.3 M
-D  7  7  5  6  0.10 s  11.7 M
-C  6  6  6  6  0.12 s  11.7 M
+N  9  9  3  3  0.01 s   3.5 M
+S 10  9  3  3  0.03 s   3.5 M
+H  4  4  8  8  0.05 s   3.5 M
+D  7  7  5  6  0.08 s   4.1 M
+C  6  6  6  6  0.09 s   4.1 M
       S    N   7S  7N   8S  8N   9S  9N  10S 10N  11S 11N  12S 12N  13S 13N
 N   7.3  7.7   66  72   54  54   36  36   22  26    6  10    0   0    0   0
 S   9.4  9.4  100 100  100 100   76  76   48  50   14  16    4   4    0   0
@@ -257,54 +257,54 @@ GLIBC_TUNABLES=glibc.malloc.hugetlb=1 taskset -c 0 ./run.sh deals/1k
 
 ### Single-core
 
-The solver fully analyzed 1000 random deals (under `deals/1k`) in just 52.6 seconds,
-averaging 19 deals per second. Below are time and memory distributions,
+The solver fully analyzed 1000 random deals (under `deals/1k`) in just 51.2 seconds,
+averaging more than 19 deals per second. Below are time and memory distributions,
 with the time maximum from `deal.310` and the memory maximum from `deal.8`.
 
 | Percentile   | 50th | 75th | 90th | 95th | 99th | 99.9th | Max  |
 |--------------|------|------|------|------|------|--------|------|
-| Time (s)     | 0.04 | 0.07 | 0.11 | 0.16 | 0.29 |  0.37  | 0.49 |
-| Memory (MiB) |  4.3 |  6.0 |  8.0 |  8.8 | 14.0 |  20.9  | 23.1 |
+| Time (s)     | 0.04 | 0.06 | 0.11 | 0.15 | 0.28 |  0.36  | 0.46 |
+| Memory (MiB) |  4.2 |  4.8 |  6.7 |  8.2 | 12.2 |  19.2  | 20.5 |
 
 One of the most difficult deals is this symmetric one, with four void suits and
-nobody holding consecutive ranks in any suit. It took the solver about 1.5 seconds.
+nobody holding consecutive ranks in any suit. It took the solver less than 1.5 seconds.
 ```
                           ♠ - ♥ Q853 ♦ AJ962 ♣ KT74
   ♠ KT74 ♥ - ♦ Q853 ♣ AJ962                       ♠ Q853 ♥ AJ962 ♦ KT74 ♣ -
                           ♠ AJ962 ♥ KT74 ♦ - ♣ Q853
-N  5  5  5  5  0.73 s  60.3 M
-S  4  4  8  7  0.91 s  60.3 M
-H  8  7  4  4  1.13 s  60.3 M
-D  4  4  7  8  1.32 s  60.3 M
-C  7  8  4  4  1.51 s  60.3 M
+N  5  5  5  5  0.71 s  52.2 M
+S  4  4  8  7  0.88 s  52.2 M
+H  8  7  4  4  1.08 s  52.2 M
+D  4  4  7  8  1.26 s  52.2 M
+C  7  8  4  4  1.44 s  52.2 M
 ```
 
 An even more freakish deal with each player holding only two suits made the solver
-work hard for more than 6 seconds!
+work hard for less than 6 seconds!
 ```
                           ♠ KJ9753 ♥ - ♦ AQT8642 ♣ -
   ♠ AQT8642 ♥ KJ9753 ♦ - ♣ -                       ♠ - ♥ - ♦ KJ9753 ♣ AQT8642
                           ♠ - ♥ AQT8642 ♦ - ♣ KJ9753
-N  7  7  7  7  3.78 s  78.9 M
-S  6  6  7  7  4.36 s  78.9 M
-H  7  7  6  6  5.28 s  78.9 M
-D  7  7  6  6  6.19 s  78.9 M
-C  6  6  7  7  6.74 s  78.9 M
+N  7  7  7  7  3.15 s  64.9 M
+S  6  6  7  7  3.64 s  64.9 M
+H  7  7  6  6  4.40 s  64.9 M
+D  7  7  6  6  5.14 s  64.9 M
+C  6  6  7  7  5.62 s  64.9 M
 ```
 
 A new champion has emerged when North and South switch hands in the symmetric
 three-suited deal above. This simple change surprisingly increases the solving
-time by more than 20x and the memory usage by 20x, overwhelmingly just
+time by more than 20x and the memory usage by about 18x, overwhelmingly just
 for NT contracts.
 ```
                           ♠ AJ962 ♥ KT74 ♦ - ♣ Q853
   ♠ KT74 ♥ - ♦ Q853 ♣ AJ962                       ♠ Q853 ♥ AJ962 ♦ KT74 ♣ -
                           ♠ - ♥ Q853 ♦ AJ962 ♣ KT74
-N  7  7  7  7 34.45 s 1147.7 M
-S  4  4  7  7 34.64 s 1147.7 M
-H  7  7  4  4 34.81 s 1147.7 M
-D  4  4  7  7 34.97 s 1147.7 M
-C  7  7  4  4 35.17 s 1147.7 M
+N  7  7  7  7 34.67 s 959.6 M
+S  4  4  7  7 34.84 s 959.6 M
+H  7  7  4  4 34.99 s 959.6 M
+D  4  4  7  7 35.14 s 959.6 M
+C  7  7  4  4 35.32 s 959.6 M
 ```
 
 ### Multi-core
@@ -314,8 +314,8 @@ The solver is single-threaded, so multiple instances of the solver are running i
 
 | # Cores   |    1 |    2 |    4 |    8 |   16 |
 |-----------|------|------|------|------|------|
-| Time (s)  | 52.6 | 31.7 | 16.3 | 10.2 |  8.3 |
-| Speed-up  |  1.0 |  1.7 |  3.2 |  5.2 |  6.3 |
+| Time (s)  | 51.2 | 29.5 | 15.3 |  9.6 |  7.9 |
+| Speed-up  |  1.0 |  1.7 |  3.3 |  5.3 |  6.5 |
 
 The scaling is decent up to 8 cores. 16 cores give small additional speed-up as the cores
 are SMT threads rather than physical cores.
