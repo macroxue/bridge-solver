@@ -2019,10 +2019,12 @@ class Play {
 
     // who's winning?
     if (At<POS>(0)) trick->lead_suit = SuitOf(card_played);
-    if (At<POS>(0) || WinOver(card_played, PreviousPlay().WinningCard())) {
-      winning_play = depth;
+    if (At<POS>(0) || WinOver(card_played, PreviousPlay().winning_card)) {
+      winning_card = card_played;
+      winning_seat = seat_to_play;
     } else {
-      winning_play = PreviousPlay().winning_play;
+      winning_card = PreviousPlay().winning_card;
+      winning_seat = PreviousPlay().winning_seat;
     }
   }
 
@@ -2627,8 +2629,11 @@ class Play {
   bool WinOver(int c1, int c2) const {
     return SuitOf(c1) == SuitOf(c2) ? HigherRank(c1, c2) : SuitOf(c1) == trump;
   }
-  int WinningCard() const { return plays[winning_play].card_played; }
-  int WinningSeat() const { return plays[winning_play].seat_to_play; }
+  // Carried from play to play rather than reached through plays[winning_play]: the winner is
+  // read far more often than it changes, and the indirection was two dependent loads, one of
+  // them deciding a branch in PlayCard().
+  int WinningCard() const { return winning_card; }
+  int WinningSeat() const { return winning_seat; }
   int LeadSuit() const { return trick->lead_suit; }
   int NextSeat(int count = 1) const { return (seat_to_play + count) & (NUM_SEATS - 1); }
   int LeftHandOpp() const { return NextSeat(1); }
@@ -2659,7 +2664,8 @@ class Play {
   int ns_tricks_won = 0;
   int seat_to_play;
   int card_played;
-  int winning_play;
+  int winning_card;
+  int winning_seat;
   OrderedCards ordered_cards;
   // The equivalence runs this play's last result relies on within its trick; see
   // ComputePatternCards().
