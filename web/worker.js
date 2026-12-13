@@ -41,5 +41,5 @@ fetch('solver.wasm')
   .then(response => response.arrayBuffer())
   .then(bytes => {
     simd = WebAssembly.validate(bytes);
-    importScripts('solver.js?v=f433c3eb');
+    importScripts('solver.js?v=37c4fcb9');
   });
