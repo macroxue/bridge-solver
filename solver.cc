@@ -2106,15 +2106,12 @@ class Play {
 
     auto both_trumps = my_trumps.Union(pd_trumps);
     auto max_trump_tricks = std::max(my_trumps.Size(), pd_trumps.Size());
-    int sure_tricks = 0;
-    Cards rank_winners;
-    for (int card : all_trumps)
-      if (both_trumps.Include(card) && sure_tricks < max_trump_tricks) {
-        ++sure_tricks;
-        rank_winners.Add(card);
-      } else
-        break;
-    return {sure_tricks, rank_winners};
+    // Our trumps above the opponents' top one (all trumps if they have none), at most
+    // max_trump_tricks of them.
+    uint64_t their_trumps = all_trumps.Value() & ~both_trumps.Value();
+    Cards rank_winners =
+        KeepTop(Cards(all_trumps.Value() & ((their_trumps & -their_trumps) - 1)), max_trump_tricks);
+    return {rank_winners.Size(), rank_winners};
   }
 
   Result SlowTrumpTricks(Cards my_trumps, Cards pd_trumps, Cards lho_trumps, Cards rho_trumps,
@@ -2398,11 +2395,12 @@ class Play {
 
   // The n highest-ranked cards of a suit, i.e. its n lowest set bits.
   static Cards KeepTop(Cards suit, int n) {
+#ifdef __BMI2__
+    // No early returns: pdep keeps the whole suit when n covers it, and n < 64 here.
+    return Cards(_pdep_u64((1ULL << std::max(n, 0)) - 1, suit.Value()));
+#else
     if (n <= 0) return Cards();
     if (suit.Size() <= n) return suit;
-#ifdef __BMI2__
-    return Cards(_pdep_u64((1ULL << n) - 1, suit.Value()));
-#else
     uint64_t bits = suit.Value(), kept = 0;
     for (int i = 0; i < n; ++i) {
       uint64_t low = bits & -bits;
