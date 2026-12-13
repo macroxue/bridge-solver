@@ -11,10 +11,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <new>
 #include <random>
 #include <vector>
 
@@ -614,6 +618,46 @@ class RelativeHands {
   uint64_t low, high, cards;
 };
 
+// Cache tables, then pool slabs, share one 2 MB huge page while they fit: one
+// page fault per process instead of hundreds for 4 KB pages. Freed memory
+// isn't reused.
+class TableArena {
+ public:
+  static void* Allocate(size_t bytes) {
+    bytes = (bytes + 63) & ~size_t(63);
+    char* base = Base();
+    if (base && used + bytes <= SIZE) {
+      void* p = base + used;
+      used += bytes;
+      return p;
+    }
+    return ::operator new(bytes, std::align_val_t(64));
+  }
+
+  static void Free(void* p) {
+    char* base = Base();
+    if (base && p >= base && p < base + SIZE) return;
+    ::operator delete(p, std::align_val_t(64));
+  }
+
+ private:
+  static char* Base() {
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+    static char* base = [] {
+      auto* p = static_cast<char*>(aligned_alloc(SIZE, SIZE));
+      if (p) madvise(p, SIZE, MADV_HUGEPAGE);
+      return p;
+    }();
+    return base;
+#else
+    return nullptr;
+#endif
+  }
+
+  static constexpr size_t SIZE = 2 << 20;
+  static inline size_t used = 0;
+};
+
 template <class Entry>
 class Cache {
  public:
@@ -621,9 +665,12 @@ class Cache {
   using HashT = decltype(Entry::hash);
 
   Cache(const char* name, int bits)
-      : cache_name(name), bits(bits), size(1 << bits), entries(new Entry[size]) {
+      : cache_name(name), bits(bits), size(1 << bits), entries(NewEntries(size)) {
     Reset();
   }
+  Cache(const Cache&) = delete;
+  Cache& operator=(const Cache&) = delete;
+  ~Cache() { DeleteEntries(entries, size); }
 
   void Reset() {
     load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
@@ -693,14 +740,24 @@ class Cache {
   }
 
  private:
+  static Entry* NewEntries(int n) {
+    auto* e = static_cast<Entry*>(TableArena::Allocate(sizeof(Entry) * n));
+    for (int i = 0; i < n; ++i) new (&e[i]) Entry;
+    return e;
+  }
+
+  static void DeleteEntries(Entry* e, int n) {
+    for (int i = 0; i < n; ++i) e[i].~Entry();
+    TableArena::Free(e);
+  }
+
   void Resize() {
-    auto old_entries = std::move(entries);
+    Entry* old_entries = entries;
     int old_size = size;
 
     // Double cache size.
     size = 1 << ++bits;
-    entries.reset(new Entry[size]);
-    CHECK(entries.get());
+    entries = NewEntries(size);
     for (int i = 0; i < size; ++i) entries[i].hash = 0;
 
     // Move entries in the old cache to the new cache.
@@ -718,12 +775,13 @@ class Cache {
         }
       }
     }
+    DeleteEntries(old_entries, old_size);
   }
 
   const char* cache_name;
   int bits;
   int size;
-  std::unique_ptr<Entry[]> entries;
+  Entry* entries;
 
   mutable int load_count;
   mutable int lookups, lookup_probes, hits;
@@ -787,8 +845,8 @@ class VectorPool {
     size_t block_bytes = (1ULL << size_class) * sizeof(T);
     size_t num_blocks = SLAB_SIZE / block_bytes;
     if (num_blocks == 0) num_blocks = 1;
-    // 32-byte aligned so a 32-byte Pattern never straddles a cache line.
-    char* slab = new (std::align_val_t(32)) char[num_blocks * block_bytes];
+    // 64-byte aligned so a 32-byte Pattern never straddles a cache line.
+    char* slab = static_cast<char*>(TableArena::Allocate(num_blocks * block_bytes));
     char*& head = free_lists[size_class];
     for (size_t i = 0; i < num_blocks; ++i) {
       char* block = slab + i * block_bytes;
@@ -909,8 +967,8 @@ class ChildPool {
 
   static void AddChunk() {
     CHECK(num_chunks < MAX_CHUNKS);
-    chunks[num_chunks++] = static_cast<Vector<Pattern>*>(
-        aligned_alloc(32, (CHUNK * sizeof(Vector<Pattern>) + 31) & ~size_t{31}));
+    chunks[num_chunks++] =
+        static_cast<Vector<Pattern>*>(TableArena::Allocate(CHUNK * sizeof(Vector<Pattern>)));
     CHECK(chunks[num_chunks - 1] != nullptr);
     capacity += CHUNK;
     if (count == 0) {
@@ -1309,7 +1367,7 @@ class Play {
 #if defined(__GNUC__) && !defined(__clang__)
   // Pins the pattern-scan loop within 64-byte lines; a shift by unrelated
   // code once cost ~10% on deals/freak/deal.2.
-  __attribute__((noinline, optimize("align-loops=32")))
+  __attribute__((noinline, aligned(64), optimize("align-loops=32")))
 #else
   __attribute__((noinline))
 #endif
