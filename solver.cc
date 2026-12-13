@@ -1222,21 +1222,20 @@ struct Trick {
       auto all_suit_cards = all_cards.Suit(suit);
       // A run ends just above a card in play, so this stops at one.
       int bottom_card = rank_winners.Suit(suit).Bottom();
-      while (runs.Include(bottom_card)) ++bottom_card;
+      bottom_card += __builtin_ctzll(~(runs.Value() >> bottom_card));
       // The number of cards kept, counting down from the top of the suit.
       int kept = all_suit_cards.Slice(0, bottom_card).Size() + 1;
-      for (int seat = 0; seat < NUM_SEATS; ++seat) {
-        if (!hands[seat].Include(bottom_card)) continue;
-        // The seat's cards of the suit as relative cards, the top card of the suit at bit 0.
-        uint64_t suit_cards = PackBits(hands[seat].Value(), all_suit_cards.Value());
-        // If this seat holds every card from the bottom rank winner to the suit bottom, the
-        // cards above them already determine the suit: stop above them. (This also keeps the
-        // suit bottom, which can't win by rank, out of the pattern.)
-        int lowest = kept + __builtin_ctzll(~(suit_cards >> kept));
-        if (lowest == all_suit_cards.Size())
-          kept = lowest - __builtin_clzll(~(suit_cards << (64 - lowest)));
-        break;
-      }
+      // The seat holding the bottom card, without a loop over seats (W=0, N=1, E=2, S=3).
+      int seat = hands[NORTH].Include(bottom_card) + 2 * hands[EAST].Include(bottom_card) +
+                 3 * hands[SOUTH].Include(bottom_card);
+      // The seat's cards of the suit as relative cards, the top card of the suit at bit 0.
+      uint64_t suit_cards = PackBits(hands[seat].Value(), all_suit_cards.Value());
+      // If this seat holds every card from the bottom rank winner to the suit bottom, the
+      // cards above them already determine the suit: stop above them. (This also keeps the
+      // suit bottom, which can't win by rank, out of the pattern.)
+      int lowest = kept + __builtin_ctzll(~(suit_cards >> kept));
+      if (lowest == all_suit_cards.Size())
+        kept = lowest - __builtin_clzll(~(suit_cards << (64 - lowest)));
       pattern_cards.Add(Cards(UnpackBits((1ULL << kept) - 1, all_suit_cards.Value())));
     }
     return pattern_cards;
