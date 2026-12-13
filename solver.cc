@@ -1938,6 +1938,36 @@ class Play {
       ordered_cards[num_ordered_cards++] = card;
     }
 
+#if defined(__BMI2__) && defined(__LZCNT__)
+    // Four cards per step, written whether or not there are that many (tzcnt/lzcnt of 0 are
+    // defined), so the loop nearly always runs once instead of exiting on a mispredict.
+    void AddCards(Cards cards) {
+      uint64_t bits = cards.Value();
+      int n = num_ordered_cards, end = n + __builtin_popcountll(bits);
+      do {
+        for (int i = 0; i < 4; ++i) {
+          ordered_cards[n + i] = char(_tzcnt_u64(bits));
+          bits = _blsr_u64(bits);
+        }
+        n += 4;
+      } while (n < end);
+      num_ordered_cards = end;
+    }
+
+    void AddReversedCards(Cards cards) {
+      uint64_t bits = cards.Value();
+      int n = num_ordered_cards, end = n + __builtin_popcountll(bits);
+      do {
+        for (int i = 0; i < 4; ++i) {
+          unsigned bottom = 63 - unsigned(_lzcnt_u64(bits));  // ~0u when bits is 0
+          ordered_cards[n + i] = char(bottom);
+          bits = _bzhi_u64(bits, bottom);  // bzhi with an index past 63 keeps all bits
+        }
+        n += 4;
+      } while (n < end);
+      num_ordered_cards = end;
+    }
+#else
     void AddCards(Cards cards) {
       for (int card : cards) AddCard(card);
     }
@@ -1948,6 +1978,7 @@ class Play {
         cards.Remove(cards.Bottom());
       }
     }
+#endif
 
     int Size() const { return num_ordered_cards; }
     int Card(int i) const { return ordered_cards[i]; }
@@ -1955,7 +1986,8 @@ class Play {
 
    private:
     short num_ordered_cards = 0;
-    char ordered_cards[TOTAL_TRICKS];
+    // Room for AddCards() writing up to three cards past the end.
+    char ordered_cards[TOTAL_TRICKS + 3];
   };
 
   // The cards in play at a trick start: those of the previous trick start less its four cards
