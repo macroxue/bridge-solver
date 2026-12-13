@@ -2250,16 +2250,9 @@ class Play {
       int opp_max = std::max(lho_hand.Suit(suit).Size(), rho_hand.Suit(suit).Size());
       int my_max_rank_winners = std::max(pd_suit.Size(), opp_max);
       int pd_max_rank_winners = std::max(my_suit.Size(), opp_max);
-      int my_winners = 0, pd_winners = 0;
-      for (int card : all_cards.Suit(suit))
-        if (my_suit.Include(card)) {
-          ++my_winners;
-          if (my_winners <= my_max_rank_winners) rank_winners.Add(card);
-        } else if (pd_suit.Include(card)) {
-          ++pd_winners;
-          if (pd_winners <= pd_max_rank_winners) pd_rank_winners.Add(card);
-        } else
-          break;
+      int my_winners, pd_winners;
+      TopRun(all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
+             my_winners, pd_winners, rank_winners, pd_rank_winners);
       my_tricks +=
           SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
       pd_tricks +=
@@ -2393,6 +2386,20 @@ class Play {
     return {0, {}};
   }
 
+  // The top cards of a suit that my partner and I hold, down to the opponents' top card: how
+  // many each of us holds, and the first max_rank_winners of each added as rank winners.
+  static void TopRun(Cards all_suit, Cards my_suit, Cards pd_suit, int my_max_rank_winners,
+                     int pd_max_rank_winners, int& my_winners, int& pd_winners,
+                     Cards& my_rank_winners, Cards& pd_rank_winners) {
+    uint64_t theirs = all_suit.Value() & ~my_suit.Union(pd_suit).Value();
+    uint64_t run = all_suit.Value() & ((theirs & -theirs) - 1);
+    Cards my_run(run & my_suit.Value()), pd_run(run & pd_suit.Value());
+    my_winners = my_run.Size();
+    pd_winners = pd_run.Size();
+    my_rank_winners.Add(KeepTop(my_run, my_max_rank_winners));
+    pd_rank_winners.Add(KeepTop(pd_run, pd_max_rank_winners));
+  }
+
   // The n highest-ranked cards of a suit, i.e. its n lowest set bits.
   static Cards KeepTop(Cards suit, int n) {
 #ifdef __BMI2__
@@ -2442,16 +2449,9 @@ class Play {
         pd_suit = KeepTop(pd_suit, max_suit_winners);
       }
 
-      int my_winners = 0, pd_winners = 0;
-      for (int card : trick->all_cards.Suit(suit))
-        if (my_suit.Include(card)) {
-          ++my_winners;
-          if (my_winners <= my_max_rank_winners) rank_winners.Add(card);
-        } else if (pd_suit.Include(card)) {
-          ++pd_winners;
-          if (pd_winners <= pd_max_rank_winners) pd_rank_winners.Add(card);
-        } else
-          break;
+      int my_winners, pd_winners;
+      TopRun(trick->all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
+             my_winners, pd_winners, rank_winners, pd_rank_winners);
       my_tricks +=
           SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
       pd_tricks +=
