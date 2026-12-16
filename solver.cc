@@ -2507,6 +2507,9 @@ class Play {
     const bool rho_has_trump = trump != NOTRUMP && rho_hand.Suit(trump);
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
       if (suit == trump || !((suit_mask >> suit) & 1)) continue;
+      // No winners unless we have the top card.
+      uint64_t all_suit = trick->all_cards.Suit(suit).Value();
+      if (!(all_suit & -all_suit & my_hand.Union(pd_hand).Value())) continue;
       auto my_suit = my_hand.Suit(suit);
       auto pd_suit = pd_hand.Suit(suit);
       auto lho_suit = lho_hand.Suit(suit);
