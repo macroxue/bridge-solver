@@ -1872,24 +1872,40 @@ class Play {
       leads.Add(my_suit.Bottom());
     }
     if (SUIT_CONTRACT) {
-      ordered_cards.AddCards(ruff_leads);
-      playable_cards.Remove(ruff_leads);
+      if (ruff_leads) {
+        ordered_cards.AddCards(ruff_leads);
+        playable_cards.Remove(ruff_leads);
+      }
     }
-    ordered_cards.AddCards(good_leads);
-    playable_cards.Remove(good_leads);
-    ordered_cards.AddReversedCards(high_leads_low);
-    playable_cards.Remove(high_leads_low);
-    ordered_cards.AddCards(high_leads);
-    playable_cards.Remove(high_leads);
-    ordered_cards.AddCards(leads);
-    playable_cards.Remove(leads);
-    ordered_cards.AddCards(void_leads);
-    playable_cards.Remove(void_leads);
+    if (good_leads) {
+      ordered_cards.AddCards(good_leads);
+      playable_cards.Remove(good_leads);
+    }
+    if (high_leads_low) {
+      ordered_cards.AddReversedCards(high_leads_low);
+      playable_cards.Remove(high_leads_low);
+    }
+    if (high_leads) {
+      ordered_cards.AddCards(high_leads);
+      playable_cards.Remove(high_leads);
+    }
+    if (leads) {
+      ordered_cards.AddCards(leads);
+      playable_cards.Remove(leads);
+    }
+    if (void_leads) {
+      ordered_cards.AddCards(void_leads);
+      playable_cards.Remove(void_leads);
+    }
     if (SUIT_CONTRACT) {
-      ordered_cards.AddCards(bad_leads);
-      playable_cards.Remove(bad_leads);
-      ordered_cards.AddCards(trump_leads);
-      playable_cards.Remove(trump_leads);
+      if (bad_leads) {
+        ordered_cards.AddCards(bad_leads);
+        playable_cards.Remove(bad_leads);
+      }
+      if (trump_leads) {
+        ordered_cards.AddCards(trump_leads);
+        playable_cards.Remove(trump_leads);
+      }
     }
     ordered_cards.AddCards(playable_cards);
   }
