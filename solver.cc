@@ -255,12 +255,6 @@ class Cards {
   Cards Remove(const Cards& c) { return bits &= ~c.bits; }
   Cards ClearSuit(int suit) { return bits &= ~MaskOf(suit); }
 
-  uint64_t ShapeParity() const {
-    uint64_t parity = 0;
-    for (int suit = 0; suit < NUM_SUITS; ++suit) parity += (Suit(suit).Size() % 2) << suit;
-    return parity;
-  }
-
   int Points() const {
     int points = 0;
     for (int card : *this)
@@ -502,6 +496,12 @@ class Shape {
   int SuitLength(int seat, int suit) const { return (value >> Offset(seat, suit)) & 0xf; }
 
   uint64_t Value() const { return value; }
+
+  // One bit per suit of a seat: whether its length is odd.
+  uint64_t Parity(int seat) const {
+    uint64_t odd = (value >> Offset(seat, NUM_SUITS - 1)) & 0x1111;
+    return (odd * 0x1248 >> 12) & 0xf;  // bits 0, 4, 8 and 12 moved together
+  }
 
   bool operator==(const Shape& s) const { return value == s.value; }
 
@@ -2151,7 +2151,7 @@ class Play {
       // 52 bits for my hand + 4 bits for partner's shape parity + 4 bits for NS tricks needed
       // in suit contracts (NT loses from splitting entries across MTD passes).
       uint64_t needed = trump == NOTRUMP ? 0 : beta - ns_tricks_won;
-      return hands[seat_to_play].PackedValue() + (hands[Partner()].ShapeParity() << TOTAL_CARDS) +
+      return hands[seat_to_play].PackedValue() + (trick->shape.Parity(Partner()) << TOTAL_CARDS) +
              (needed << (TOTAL_CARDS + 4));
     } else if (auto my_suit = hands[seat_to_play].Suit(LeadSuit())) {
       // 13/52 bits for all cards in suit + 6 bits for winner in the trick + 2 bits for lead seat.
