@@ -1973,33 +1973,30 @@ class Play {
         }
       }
     }
-    // discard
-    int num_discards = 0;
-    struct {
-      int card;
-      int weight;
-    } discards[NUM_SUITS];
+    // discard: the bottom card of each side suit, as its suit's length and the card inverted.
+    int num_discards = 0, discards[NUM_SUITS] = {};
+    Cards bottoms;
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
       if (suit == trump) continue;
-      if (auto my_suit = playable_cards.Suit(suit))
-        discards[num_discards++] = {my_suit.Bottom(), my_suit.Size()};
-    }
-    if (num_discards >= 2) {
-      // Sort discards with up to 3 comparisons.
-      auto compare_swap = [&discards](int a, int b) {
-        if (discards[a].weight < discards[b].weight) std::swap(discards[a], discards[b]);
-      };
-      compare_swap(0, 1);
-      if (num_discards >= 3) {
-        compare_swap(1, 2);
-        compare_swap(0, 1);
+      if (auto my_suit = playable_cards.Suit(suit)) {
+        int bottom = my_suit.Bottom();
+        discards[num_discards++] = my_suit.Size() << 6 | (bottom ^ 63);
+        bottoms.Add(bottom);
       }
     }
-    for (int i = 0; i < num_discards; ++i) {
-      ordered_cards.AddCard(discards[i].card);
-      playable_cards.Remove(discards[i].card);
-    }
-    ordered_cards.AddCards(playable_cards);
+    CHECK(num_discards <= 3);  // no card of the suit led
+    // Longest suit first, the earlier suit on a tie. Sign masks, as GCC may turn std::max()
+    // into branches.
+    auto compare_swap = [&discards](int a, int b) {
+      int diff = discards[a] - discards[b], swap = diff & (diff >> 31);
+      discards[a] -= swap;
+      discards[b] += swap;
+    };
+    compare_swap(0, 1);
+    compare_swap(1, 2);
+    compare_swap(0, 1);
+    ordered_cards.AddDiscards(discards, num_discards);
+    ordered_cards.AddCards(playable_cards.Different(bottoms));
   }
 
   class OrderedCards {
@@ -2052,6 +2049,13 @@ class Play {
       }
     }
 #endif
+
+    // Adds the first n of three discards (see OrderCards()), writing all three.
+    void AddDiscards(const int* discards, int n) {
+      for (int i = 0; i < 3; ++i)
+        ordered_cards[num_ordered_cards + i] = char((discards[i] & 63) ^ 63);
+      num_ordered_cards += n;
+    }
 
     int Size() const { return num_ordered_cards; }
     int Card(int i) const { return ordered_cards[i]; }
