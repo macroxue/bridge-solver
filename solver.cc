@@ -1606,6 +1606,10 @@ class Play {
   // The rank winners stand on their own: the claim holds wherever the cards from the top of
   // each suit down to them are in the same hands, so it relies on no equivalence run.
   bool SecondSeatSureTricks(int beta, Result& result) const {
+    const int remaining = hands[seat_to_play].Size();
+    const int needed =
+        NsToPlay() ? beta - ns_tricks_won : remaining - (beta - ns_tricks_won) + 1;
+    if (needed > 1 && trump != NOTRUMP) return false;  // only this trick is sure
     const int lead = PreviousPlay().card_played, suit = SuitOf(lead);
     const Cards my_hand = hands[seat_to_play], pd_hand = hands[Partner()];
     const Cards third_hand = hands[LeftHandOpp()];
@@ -1624,12 +1628,8 @@ class Play {
         return false;
       rank_winners.Add(top);
     }
-    const int remaining = my_hand.Size();
-    const int needed =
-        NsToPlay() ? beta - ns_tricks_won : remaining - (beta - ns_tricks_won) + 1;
     int sure_tricks = 1;
     if (sure_tricks < needed) {
-      if (trump != NOTRUMP) return false;
       // Notrump: the hand that wins this trick leads to the next one and cashes.
       const Cards winner_hand =
           !pd_suit || (my_suit && HigherRank(my_suit.Top(), pd_suit.Top())) ? my_hand : pd_hand;
