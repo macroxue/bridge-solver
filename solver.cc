@@ -1699,6 +1699,8 @@ class Play {
       return result;
     }
 
+    // The cards worth trying: not tried yet, with a rank that is still relevant.
+    Cards untried_cards = playable_cards;
     const auto cutoff_hash = cutoff_cache.Hash(BuildCutoffIndex<POS>(beta));
     const int cutoff_card = LookupCutoffCard<POS>(cutoff_hash);
     int card;
@@ -1738,35 +1740,36 @@ class Play {
     // The equivalence runs a failure of every card relies on.
     Cards runs = NextRuns<POS>();
 
-    int min_relevant_ranks[NUM_SUITS] = {TWO, TWO, TWO, TWO};
-    // If a card's rank is irrelevant, a relevant rank must be higher.
-    auto update_relevant_ranks = [&min_relevant_ranks](int card, Cards branch_rank_winners) {
+    // If a card's rank is irrelevant, a relevant rank must be higher: at least that of the
+    // suit's lowest rank winner.
+    auto drop_irrelevant_cards = [&untried_cards](int card, Cards branch_rank_winners) {
       int suit = SuitOf(card);
-      auto suit_rank_winners = branch_rank_winners.Suit(suit);
-      if (!suit_rank_winners)
-        min_relevant_ranks[suit] = NUM_RANKS;
-      else if (LowerRank(card, suit_rank_winners.Bottom()))
-        min_relevant_ranks[suit] =
-            std::max(min_relevant_ranks[suit], RankOf(suit_rank_winners.Bottom()));
+      uint64_t winners = branch_rank_winners.Suit(suit).Value();
+      if (winners >> card) return;  // the card or a lower one wins by rank
+      uint64_t relevant = winners ? ~0ULL >> __builtin_clzll(winners) : 0;
+      untried_cards.Remove(Cards(MaskOf(suit) & ~relevant));
     };
-    update_relevant_ranks(card, rank_winners);
+    untried_cards.Remove(card);
+    drop_irrelevant_cards(card, rank_winners);
     Cards tried_cards;
     tried_cards.Add(card);
-    if (playable_cards) {  // the cut-off card didn't cut: order the other cards after it
+    if (untried_cards && playable_cards) {  // the cut-off card didn't cut: order the rest
       ordered_cards.Reset();
       ordered_cards.AddCard(card);
       OrderCards<POS>(playable_cards, beta);
     }
-    for (int i = 1; i < ordered_cards.Size(); ++i) {
+    for (int i = 1; untried_cards; ++i) {
       card = ordered_cards.Card(i);
-      int suit = SuitOf(card), rank = RankOf(card);
-      // Try a card if its rank is still relevant and it isn't equivalent to a tried card.
-      Cards equivalent_run;
-      if (rank >= min_relevant_ranks[suit]) {
-        equivalent_run = trick->EquivalentRun(card, tried_cards.Suit(suit), hands[seat_to_play]);
-        runs.Add(equivalent_run);
+      if (!untried_cards.Include(card)) {
+        tried_cards.Add(card);
+        continue;
       }
-      if (rank >= min_relevant_ranks[suit] && !equivalent_run) {
+      untried_cards.Remove(card);
+      // Try the card if it isn't equivalent to a tried card.
+      Cards equivalent_run = trick->EquivalentRun(card, tried_cards.Suit(SuitOf(card)),
+                                                  hands[seat_to_play]);
+      runs.Add(equivalent_run);
+      if (!equivalent_run) {
         auto [branch_ns_tricks, branch_rank_winners] = search_card(card);
         ns_tricks = ns_to_play ? std::max(ns_tricks, branch_ns_tricks)
                                : std::min(ns_tricks, branch_ns_tricks);
@@ -1786,7 +1789,7 @@ class Play {
         }
         runs.Add(NextRuns<POS>());
         rank_winners.Add(branch_rank_winners);
-        update_relevant_ranks(card, branch_rank_winners);
+        drop_irrelevant_cards(card, branch_rank_winners);
       }
       tried_cards.Add(card);
     }
