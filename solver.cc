@@ -1365,9 +1365,10 @@ class Play {
   // Split out so non-trick-start calls skip this large frame's prologue. Only
   // matters natively; wasm (Binaryen inlines it back) has cheap prologues.
 #if defined(__GNUC__) && !defined(__clang__)
-  // Pins the pattern-scan loop within 64-byte lines; a shift by unrelated
-  // code once cost ~10% on deals/freak/deal.2.
-  __attribute__((noinline, aligned(64), optimize("align-loops=32")))
+  // Pins the pattern-scan loop within a 64-byte line; crossing one costs
+  // ~10-15% on deals/freak/deal.2. GCC enters the loop in the middle, so its
+  // first block is aligned as a jump target.
+  __attribute__((noinline, aligned(64), optimize("align-loops=32", "align-jumps=64")))
 #else
   __attribute__((noinline))
 #endif
