@@ -55,7 +55,8 @@ struct CliOptions {
     printf("%s  A fast double-dummy solver for the card game of Bridge.\n", name);
     printf(
         "\t-r           Solve a random deal.\n"
-        "\t-f <file>    Solve a deal in the input file. See files in *_deals/ for examples.\n"
+        "\t-f <file>... Solve the deal in each input file, e.g. deals/1k/deal.*, naming the file\n"
+        "\t             before its results when there are several. See deals/ for examples.\n"
         "\t-c <code>    Solve a deal defined by its unique code. See -m below.\n"
         "\t-p           Play interactively, possibly exploring all paths.\n"
         "\n"
@@ -78,10 +79,10 @@ double Now() {
   return now.tv_sec + now.tv_usec * 1e-6;
 }
 
-Deal ReadDeal(std::vector<int>& trumps, std::vector<int>& lead_seats) {
-  auto* const input_file = fopen(cli_options.input_file, "rt");
+Deal ReadDeal(const char* file_name, std::vector<int>& trumps, std::vector<int>& lead_seats) {
+  auto* const input_file = fopen(file_name, "rt");
   if (!input_file) {
-    fprintf(stderr, "Input file not found: '%s'.\n", cli_options.input_file);
+    fprintf(stderr, "Input file not found: '%s'.\n", file_name);
     exit(-1);
   }
   // read hands
@@ -402,26 +403,14 @@ class InteractivePlay {
   std::vector<PlayRecord> play_history;
 };
 
-int main(int argc, char* argv[]) {
-  cli_options.Read(argc, argv);
-
-  Deal deal;
-  std::vector<int> trumps = {NOTRUMP, SPADE, HEART, DIAMOND, CLUB};
-  std::vector<int> lead_seats = {WEST, EAST, NORTH, SOUTH};
-  if (cli_options.code)
-    deal = DecodeDeal(cli_options.code);
-  else if (cli_options.input_file)
-    deal = ReadDeal(trumps, lead_seats);
-  else if (cli_options.randomize)
-    deal = RandomDeal();
-  else
-    cli_options.ShowUsage(argv[0]);
+// Solves one deal as the options say.
+void SolveDeal(Deal deal, std::vector<int> trumps, std::vector<int> lead_seats) {
   if (cli_options.shuffle_seats) deal = ShuffleDeal(deal, cli_options.shuffle_seats);
 
   if (cli_options.show_hands_mask & 1) printf("# %s\n", EncodeDeal(deal).c_str());
   if (cli_options.show_hands_mask & 2) ShowCompact(deal);
   if (cli_options.show_hands_mask & 4) ShowDetailed(deal);
-  if (cli_options.deal_only) return 0;
+  if (cli_options.deal_only) return;
 
   if (cli_options.trump != -1) {
     trumps.clear();
@@ -460,6 +449,34 @@ int main(int argc, char* argv[]) {
       printf(" %5.2f s %5.1f M\n", Now() - start_time, peak_mb);
     };
     Solve(deal, trumps, lead_seats, trump_start, seat_done, trump_done);
+  }
+}
+
+int main(int argc, char* argv[]) {
+  cli_options.Read(argc, argv);
+
+  const std::vector<int> all_trumps = {NOTRUMP, SPADE, HEART, DIAMOND, CLUB};
+  const std::vector<int> all_lead_seats = {WEST, EAST, NORTH, SOUTH};
+  if (cli_options.code) {
+    SolveDeal(DecodeDeal(cli_options.code), all_trumps, all_lead_seats);
+  } else if (cli_options.input_file) {
+    // Files after the options are more input files.
+    std::vector<const char*> files = {cli_options.input_file};
+    files.insert(files.end(), argv + optind, argv + argc);
+    for (const char* file : files) {
+      if (files.size() > 1) {
+        const char* slash = strrchr(file, '/');
+        printf("%s\n", slash ? slash + 1 : file);
+      }
+      auto trumps = all_trumps;
+      auto lead_seats = all_lead_seats;
+      Deal deal = ReadDeal(file, trumps, lead_seats);
+      SolveDeal(deal, trumps, lead_seats);
+    }
+  } else if (cli_options.randomize) {
+    SolveDeal(RandomDeal(), all_trumps, all_lead_seats);
+  } else {
+    cli_options.ShowUsage(argv[0]);
   }
   return 0;
 }
