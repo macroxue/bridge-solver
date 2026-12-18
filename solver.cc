@@ -2067,8 +2067,8 @@ class Play {
 
    private:
     short num_ordered_cards = 0;
-    // Room for AddCards() writing up to three cards past the end.
-    char ordered_cards[TOTAL_TRICKS + 3];
+    // Room for AddCards() writing a block of four past the end when given no cards.
+    char ordered_cards[TOTAL_TRICKS + 4];
   };
 
   // The cards in play at a trick start: those of the previous trick start less its four cards
