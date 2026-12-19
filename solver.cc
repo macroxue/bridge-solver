@@ -384,14 +384,6 @@ class Hands {
 
   int num_tricks() const { return hands[WEST].Size(); }
 
-  int num_voids() const {
-    int voids = 0;
-    for (int seat = 0; seat < NUM_SEATS; ++seat)
-      for (int suit = 0; suit < NUM_SUITS; ++suit)
-        if (hands[seat].Suit(suit).Size() == 0) ++voids;
-    return voids;
-  }
-
   void Show() const {
     for (int seat = 0; seat < NUM_SEATS; ++seat) {
       hands[seat].Show();
@@ -3141,7 +3133,6 @@ void Solve(const Deal& deal, const std::vector<int>& trumps, const std::vector<i
         VectorPool<Pattern>::ShowStatistics();
       }
       seat_done(trump, lead_seat, ns_tricks);
-      if (hands.num_voids() >= 4) cutoff_cache.Reset();
     }
     ClearCaches();
     trump_done(trump);
