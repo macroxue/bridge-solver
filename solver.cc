@@ -577,6 +577,9 @@ class RelativeHands {
 #endif
   uint64_t Low() const { return low; }
   uint64_t High() const { return high; }
+  uint64_t Mask() const { return cards; }
+  // The seat holding card `number`, which must be one of these cards.
+  int SeatOf(int number) const { return (low >> number & 1) + (high >> number & 1) * 2; }
 
   // The cards here expanded to their real positions in all_cards.
   Cards GetRankWinners(Cards all_cards) const {
@@ -612,9 +615,6 @@ class RelativeHands {
   }
 
  private:
-  // The seat holding a card, by number.
-  int SeatOf(int number) const { return (low >> number & 1) + (high >> number & 1) * 2; }
-
   uint64_t low, high, cards;
 };
 
@@ -937,6 +937,85 @@ class Vector {
 
 struct Pattern;
 
+// Proves a new pattern without one of its cards from the patterns stored before it. Let X be
+// the lowest card of a suit in the pattern, and P' the pattern without X. If, for every other
+// seat that can hold X in a position matching P', a stored pattern bounds the positions where
+// it does on the new pattern's side, P' holds with the weakest of those bounds. Such patterns
+// hold X in that seat and otherwise only cards of the new pattern in the same seats, so
+// Pattern::Update() finds most of them in the patterns it compares on its way down.
+class OwnerVariants {
+ public:
+  OwnerVariants(const RelativeHands& hands, Bounds bounds, int remaining_tricks, Cards all_cards,
+                Cards pattern_cards)
+      : hands(hands),
+        low(hands.Low()),
+        high(hands.High()),
+        cards(hands.Mask()),
+        remaining_tricks(remaining_tricks),
+        upper_side(bounds.lower == 0),
+        bound(upper_side ? bounds.upper : bounds.lower) {
+    Cards bottoms;
+    for (int suit = 0; suit < NUM_SUITS; ++suit)
+      if (Cards suit_cards = pattern_cards.Suit(suit)) bottoms.Add(suit_cards.Bottom());
+    candidates = PackBits(bottoms.Value(), all_cards.Value());
+  }
+
+  // Takes a pattern holding only the new pattern's cards, with `diff` its one candidate held by
+  // another seat.
+  void See(const Pattern& pattern, uint64_t diff);
+
+  // The new pattern less the card that gives the tightest bound still deciding `relative_beta`.
+  bool Merge(Cards all_cards, Shape shape, int relative_beta, RelativeHands& merged_hands,
+             Bounds& merged_bounds) const {
+    if (!(found[0] | found[1] | found[2] | found[3])) return false;
+    int best_bound = -1, best_card = -1;
+    for (int suit = 0; suit < NUM_SUITS; ++suit) {
+      uint64_t pinned = cards & PackBits(all_cards.Suit(suit).Value(), all_cards.Value());
+      if (!pinned) continue;
+      int x = 63 - __builtin_clzll(pinned);
+      uint64_t rest = pinned & ~(1ULL << x);
+      int owner = int(low >> x & 1) + 2 * int(high >> x & 1);
+      int merged = bound;
+      bool proven = true;
+      for (int seat = 0; seat < NUM_SEATS && proven; ++seat) {
+        if (seat == owner) continue;
+        // A seat with no card of the suit beyond its pinned ones can't hold X.
+        uint64_t seat_cards = (seat & 1 ? low : ~low) & (seat & 2 ? high : ~high);
+        if (shape.SuitLength(seat, suit) <= __builtin_popcountll(rest & seat_cards)) continue;
+        if (!(found[seat] >> x & 1))
+          proven = false;
+        else
+          merged = upper_side ? std::max(merged, int(best[x][seat]))
+                              : std::min(merged, int(best[x][seat]));
+      }
+      if (!proven || (upper_side ? merged >= relative_beta : merged < relative_beta)) continue;
+      if (best_card < 0 || (upper_side ? merged < best_bound : merged > best_bound)) {
+        best_bound = merged;
+        best_card = x;
+      }
+    }
+    if (best_card < 0) return false;
+    merged_hands = hands.Keep(cards & ~(1ULL << best_card));
+    merged_bounds = upper_side ? Bounds{0, char(best_bound)}
+                               : Bounds{char(best_bound), char(remaining_tricks)};
+    return true;
+  }
+
+  uint64_t Candidates() const { return candidates; }
+
+ private:
+  const RelativeHands hands;
+  const uint64_t low, high, cards;
+  const int remaining_tricks;
+  const bool upper_side;  // the new pattern's bound: an upper bound, else a lower one
+  const int bound;
+  uint64_t candidates;  // the lowest card of each suit in the new pattern
+  // Bit x of found[seat]: a pattern holds the new pattern's cards with candidate x in `seat`,
+  // its tightest bound in best[x][seat].
+  uint64_t found[NUM_SEATS] = {};
+  char best[TOTAL_CARDS][NUM_SEATS];
+};
+
 // 80+% of patterns have no subpatterns, so a 12-byte Vector embedded in every one of them is
 // mostly dead weight. The lists live here instead and a pattern holds a 4-byte handle, 0 for
 // none. That keeps Pattern at 32 bytes: two to a cache line and never straddling one, where 40
@@ -1067,22 +1146,36 @@ struct Pattern {
     return Scan(patterns, position, beta);
   }
 
-  // Patterns are sorted by order, most generic first.
-  static void Update(Vector<Pattern>& patterns, Pattern& new_pattern) {
+  // Patterns are sorted by order, most generic first. Shows `variants` the patterns compared
+  // on the way down.
+  static void Update(Vector<Pattern>& patterns, Pattern& new_pattern,
+                     OwnerVariants* variants = nullptr) {
     size_t n = patterns.size(), pos = 0;
     // Local copies: the compiler can't prove new_pattern is disjoint from
     // patterns, so it would reload these on every comparison.
     const RelativeHands new_hands = new_pattern.hands;
     const uint16_t new_order = new_pattern.order;
     const Bounds new_bounds = new_pattern.bounds;
+    // A variant differs from the new pattern only in one candidate's seat. Without variants,
+    // no pattern passes.
+    const uint64_t candidates = variants ? variants->Candidates() : 0;
     // Go under the most generic pattern including the new one.
     for (; pos < n && patterns[pos].order <= new_order; ++pos) {
       auto& pattern = patterns[pos];
-      if (!new_hands.Include(pattern.hands)) continue;
+      // Whether new_hands.Include(pattern.hands), from the words OwnerVariants needs too.
+      const uint64_t cards = pattern.hands.Mask();
+      const uint64_t diff =
+          ((pattern.hands.Low() ^ new_hands.Low()) | (pattern.hands.High() ^ new_hands.High())) &
+          cards;
+      const uint64_t outside = cards & ~new_hands.Mask();
+      if (const uint64_t miss = diff | outside) {
+        if (!(miss & ~candidates) && !(miss & (miss - 1))) variants->See(pattern, miss);
+        continue;
+      }
       if (new_hands.Equals(pattern.hands))
         pattern.bounds = pattern.bounds.Intersect(new_bounds);
       else
-        Update(pattern.MutableChildren(), new_pattern);
+        Update(pattern.MutableChildren(), new_pattern, variants);
       return;
     }
     // Adopt more specific patterns, dropping those with no tighter bounds but
@@ -1155,6 +1248,20 @@ struct Pattern {
 #ifndef _DEBUG
 static_assert(sizeof(Pattern) == 32, "two to a cache line");
 #endif
+
+void OwnerVariants::See(const Pattern& pattern, uint64_t diff) {
+  if (upper_side ? pattern.bounds.upper >= remaining_tricks : pattern.bounds.lower <= 0) return;
+  int card = __builtin_ctzll(diff);
+  int seat = pattern.hands.SeatOf(card);
+  int pattern_bound = upper_side ? pattern.bounds.upper : pattern.bounds.lower;
+  char& slot = best[card][seat];
+  if (!(found[seat] & diff)) {
+    found[seat] |= diff;
+    slot = pattern_bound;
+  } else if (upper_side ? pattern_bound < slot : pattern_bound > slot) {
+    slot = pattern_bound;
+  }
+}
 
 // A cache line each, so that a lookup reads one line: the hash and the seat's patterns.
 struct alignas(64) ShapeEntry {
@@ -1422,7 +1529,26 @@ class Play {
 #ifdef _DEBUG
     new_shape_entry->shape = trick->shape;
 #endif
-    Pattern::Update(new_shape_entry->patterns[seat_to_play], new_pattern);
+    auto& patterns = new_shape_entry->patterns[seat_to_play];
+    // Merging pays only with fewer tricks left; the overhead outweighs it above.
+    if (remaining_tricks > 8) {
+      Pattern::Update(patterns, new_pattern);
+      return {ns_tricks, pattern_cards};
+    }
+    OwnerVariants variants(new_pattern.hands, bounds, remaining_tricks, trick->all_cards,
+                           pattern_cards);
+    Pattern::Update(patterns, new_pattern, &variants);
+    // Return the merged pattern's fewer cards, for more general patterns up the tree.
+    RelativeHands merged_hands;
+    Bounds merged_bounds;
+    if (variants.Merge(trick->all_cards, trick->shape, beta - ns_tricks_won, merged_hands,
+                       merged_bounds)) {
+      Pattern merged(merged_hands, merged_bounds);
+      VERBOSE(ShowPattern("merge", merged, trick->shape));
+      Pattern::Update(patterns, merged);
+      int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
+      return {ns_tricks_won + bound, merged.GetRankWinners(trick->all_cards)};
+    }
     return {ns_tricks, pattern_cards};
   }
 
