@@ -2276,10 +2276,9 @@ class Play {
       return trick->all_cards.Suit(LeadSuit()).PackedValue() + (uint64_t(winner) << TOTAL_CARDS) +
              (uint64_t((this - Pos<POS>())->seat_to_play) << (TOTAL_CARDS + 6));
     } else {
-      // 52 bits for my hand + 6 bits for winner in the trick + 4 bits for NS tricks needed
-      // in suit contracts.
+      // 52 bits for my hand + 6 bits for winner in the trick + 4 bits for NS tricks needed.
       auto winner = trump == NOTRUMP ? PreviousPlay().WinningSeat() : PreviousPlay().WinningCard();
-      uint64_t needed = trump == NOTRUMP ? 0 : beta - ns_tricks_won;
+      uint64_t needed = beta - ns_tricks_won;
       return hands[seat_to_play].PackedValue() + (uint64_t(winner) << TOTAL_CARDS) +
              (needed << (TOTAL_CARDS + 6));
     }
