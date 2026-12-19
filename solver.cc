@@ -1962,10 +1962,8 @@ class Play {
       if (my_suit.Size() >= 2 && rho_suit.Size() >= 2) {
         if ((my_suit.Include(a) && rho_suit.Include(k)) ||
             (my_suit.Include(k) && rho_suit.Include(a) && !our_suits.Include(q))) {
-          if (SUIT_CONTRACT) {
-            bad_leads.Add(my_suit.Top());
-            continue;
-          }
+          bad_leads.Add(my_suit.Top());
+          continue;
         }
       }
       Cards akq = Cards().Add(a).Add(k).Add(q);
@@ -2019,11 +2017,11 @@ class Play {
       ordered_cards.AddCards(void_leads);
       playable_cards.Remove(void_leads);
     }
+    if (bad_leads) {
+      ordered_cards.AddCards(bad_leads);
+      playable_cards.Remove(bad_leads);
+    }
     if (SUIT_CONTRACT) {
-      if (bad_leads) {
-        ordered_cards.AddCards(bad_leads);
-        playable_cards.Remove(bad_leads);
-      }
       if (trump_leads) {
         ordered_cards.AddCards(trump_leads);
         playable_cards.Remove(trump_leads);
