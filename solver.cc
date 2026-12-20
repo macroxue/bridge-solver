@@ -481,8 +481,15 @@ class Shape {
         value += uint64_t(hands[seat].Suit(suit).Size()) << Offset(seat, suit);
   }
 
+  // The four seats of a trick are consecutive: place the units as if `seat` were West, then
+  // rotate them into place.
   void PlayCards(int seat, int c1, int c2, int c3, int c4) {
-    value -= Unit(seat, c1) + Unit(seat + 1, c2) + Unit(seat + 2, c3) + Unit(seat + 3, c4);
+    uint64_t units = (1ULL << Offset(0, 0) >> 4 * SuitOf(c1)) +
+                     (1ULL << Offset(1, 0) >> 4 * SuitOf(c2)) +
+                     (1ULL << Offset(2, 0) >> 4 * SuitOf(c3)) +
+                     (1ULL << Offset(3, 0) >> 4 * SuitOf(c4));
+    int shift = 16 * (seat & (NUM_SEATS - 1));
+    value -= (units >> shift) | (units << (-shift & 63));
   }
 
   int SuitLength(int seat, int suit) const { return (value >> Offset(seat, suit)) & 0xf; }
@@ -499,10 +506,6 @@ class Shape {
 
  private:
   static int Offset(int seat, int suit) { return 60 - (seat * NUM_SUITS + suit) * 4; }
-  // One card of the suit of `card` in the hand of `seat`, which may be 4 or more.
-  static uint64_t Unit(int seat, int card) {
-    return 1ULL << Offset(seat & (NUM_SEATS - 1), SuitOf(card));
-  }
 
   uint64_t value;
 };
