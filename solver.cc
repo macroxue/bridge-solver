@@ -657,16 +657,23 @@ class Cache {
   using HashT = decltype(Entry::hash);
 
   Cache(const char* name, int bits)
-      : cache_name(name), bits(bits), size(1 << bits), entries(NewEntries(size)) {
+      : cache_name(name), bits(bits), size(1 << bits), entries(NewEntries(size)),
+        filled(new uint64_t[FilledWords()]()) {
+    for (int i = 0; i < size; ++i) entries[i].hash = 0;
     Reset();
   }
   Cache(const Cache&) = delete;
   Cache& operator=(const Cache&) = delete;
   ~Cache() { DeleteEntries(entries, size); }
 
+  // Clear only the filled slots, in address order.
   void Reset() {
+    for (int w = 0; w < FilledWords(); ++w) {
+      for (uint64_t mask = filled[w]; mask; mask &= mask - 1)
+        entries[w * 64 + __builtin_ctzll(mask)].Reset(0);
+      filled[w] = 0;
+    }
     load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
-    for (int i = 0; i < size; ++i) entries[i].Reset(0);
   }
 
   void ShowStatistics() const {
@@ -724,6 +731,7 @@ class Cache {
       }
       if (entry.hash == 0) {
         ++load_count;
+        MarkFilled((index + d) & (size - 1));
         entry.Reset(hash);
         return &entry;
       }
@@ -732,6 +740,9 @@ class Cache {
   }
 
  private:
+  int FilledWords() const { return (size + 63) / 64; }
+  void MarkFilled(uint64_t slot) { filled[slot / 64] |= uint64_t(1) << (slot % 64); }
+
   static Entry* NewEntries(int n) {
     auto* e = static_cast<Entry*>(TableArena::Allocate(sizeof(Entry) * n));
     for (int i = 0; i < n; ++i) new (&e[i]) Entry;
@@ -751,6 +762,7 @@ class Cache {
     size = 1 << ++bits;
     entries = NewEntries(size);
     for (int i = 0; i < size; ++i) entries[i].hash = 0;
+    filled.reset(new uint64_t[FilledWords()]());
 
     // Move entries in the old cache to the new cache.
     load_count = 0;
@@ -763,6 +775,7 @@ class Cache {
         if (entry.hash == 0) {
           old_entries[i].MoveTo(entry);
           ++load_count;
+          MarkFilled((index + d) & (size - 1));
           break;
         }
       }
@@ -774,6 +787,8 @@ class Cache {
   int bits;
   int size;
   Entry* entries;
+  // One bit per slot filled since the last Reset().
+  std::unique_ptr<uint64_t[]> filled;
 
   mutable int load_count;
   mutable int lookups, lookup_probes, hits;
