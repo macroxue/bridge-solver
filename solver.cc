@@ -1742,11 +1742,24 @@ class Play {
     Bounds merged_bounds;
     if (variants.Merge(trick->all_cards, trick->shape, beta - ns_tricks_won, merged_hands,
                        merged_bounds)) {
-      Pattern merged(merged_hands, merged_bounds);
-      VERBOSE(ShowPattern("merge", merged, trick->shape));
-      Pattern::Update(patterns, merged);
-      int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
-      return {ns_tricks_won + bound, merged.GetRankWinners(trick->all_cards)};
+      for (;;) {
+        Pattern merged(merged_hands, merged_bounds);
+        VERBOSE(ShowPattern("merge", merged, trick->shape));
+        Cards merged_cards = merged.GetRankWinners(trick->all_cards);
+        if (merged.Order() == 0) {
+          Pattern::Update(patterns, merged);
+          int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
+          return {ns_tricks_won + bound, merged_cards};
+        }
+        OwnerVariants next_variants(merged.hands, merged_bounds, remaining_tricks,
+                                    trick->all_cards, merged_cards);
+        Pattern::Update(patterns, merged, &next_variants);
+        if (!next_variants.Merge(trick->all_cards, trick->shape, beta - ns_tricks_won,
+                                 merged_hands, merged_bounds)) {
+          int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
+          return {ns_tricks_won + bound, merged_cards};
+        }
+      }
     }
     return {ns_tricks, pattern_cards};
   }
