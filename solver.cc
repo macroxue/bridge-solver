@@ -1092,8 +1092,7 @@ struct Pattern;
 // Pattern::Update() finds most of them in the patterns it compares on its way down.
 class OwnerVariants {
  public:
-  OwnerVariants(const RelativeHands& hands, Bounds bounds, int remaining_tricks, Cards all_cards,
-                Cards pattern_cards)
+  OwnerVariants(const RelativeHands& hands, Bounds bounds, int remaining_tricks, Cards all_cards)
       : hands(hands),
         low(hands.Low()),
         high(hands.High()),
@@ -1101,10 +1100,14 @@ class OwnerVariants {
         remaining_tricks(remaining_tricks),
         upper_side(bounds.lower == 0),
         bound(upper_side ? bounds.upper : bounds.lower) {
-    Cards bottoms;
-    for (int suit = 0; suit < NUM_SUITS; ++suit)
-      if (Cards suit_cards = pattern_cards.Suit(suit)) bottoms.Add(suit_cards.Bottom());
-    candidates = PackBits(bottoms.Value(), all_cards.Value());
+    candidates = 0;
+    int offset = 0;
+    for (int suit = 0; suit < NUM_SUITS; ++suit) {
+      int len = all_cards.Suit(suit).Size();
+      uint64_t pinned = cards & (((1ULL << len) - 1) << offset);
+      if (pinned) candidates |= 1ULL << (63 - __builtin_clzll(pinned));
+      offset += len;
+    }
   }
 
   // Takes a pattern holding only the new pattern's cards, with `diff` its one candidate held by
@@ -1114,11 +1117,16 @@ class OwnerVariants {
   // The new pattern less the card that gives the tightest bound still deciding `relative_beta`.
   bool Merge(Cards all_cards, Shape shape, int relative_beta, RelativeHands& merged_hands,
              Bounds& merged_bounds) const {
-    if (!(found[0] | found[1] | found[2] | found[3])) return false;
+    uint64_t any_found = found[0] | found[1] | found[2] | found[3];
+    if (!any_found) return false;
     int best_bound = -1, best_card = -1;
+    int offset = 0;
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
-      uint64_t pinned = cards & PackBits(all_cards.Suit(suit).Value(), all_cards.Value());
-      if (!pinned) continue;
+      int len = all_cards.Suit(suit).Size();
+      uint64_t suit_mask = ((1ULL << len) - 1) << offset;
+      offset += len;
+      if (!(any_found & suit_mask)) continue;
+      uint64_t pinned = cards & suit_mask;
       int x = 63 - __builtin_clzll(pinned);
       uint64_t rest = pinned & ~(1ULL << x);
       int owner = int(low >> x & 1) + 2 * int(high >> x & 1);
@@ -1333,9 +1341,9 @@ struct Pattern {
     return Scan(p, n, position, beta);
   }
 
-  // Patterns are sorted by order, most generic first. Shows `variants` the patterns compared
-  // on the way down.
-  template <class List>
+  // Patterns are sorted by order, most generic first. When TRACK_VARIANTS is true, shows
+  // `variants` the patterns compared on the way down.
+  template <bool TRACK_VARIANTS = false, class List>
   static void Update(List& patterns, Pattern& new_pattern, OwnerVariants* variants = nullptr) {
     size_t n = patterns.size(), pos = 0;
     // Local copies: the compiler can't prove new_pattern is disjoint from
@@ -1343,27 +1351,30 @@ struct Pattern {
     const RelativeHands new_hands = new_pattern.hands;
     const uint8_t new_order = new_pattern.Order();
     const Bounds new_bounds = new_pattern.bounds;
-    // A variant differs from the new pattern only in one candidate's seat. Without variants,
-    // no pattern passes.
-    const uint64_t candidates = variants ? variants->Candidates() : 0;
+    // A variant differs from the new pattern only in one candidate's seat.
+    const uint64_t candidates = TRACK_VARIANTS ? variants->Candidates() : 0;
     // Go under the most generic pattern including the new one.
     for (; pos < n && patterns[pos].Order() <= new_order; ++pos) {
       auto& pattern = patterns[pos];
-      // Whether new_hands.Include(pattern.hands), from the words OwnerVariants needs too.
-      const uint64_t cards = pattern.hands.Mask();
-      const uint64_t diff =
-          ((pattern.hands.Low() ^ new_hands.Low()) | (pattern.hands.High() ^ new_hands.High())) &
-          cards;
-      const uint64_t outside = cards & ~new_hands.Mask();
-      if (const uint64_t miss = diff | outside) {
-        if (!(miss & ~candidates) && !(miss & (miss - 1))) variants->See(pattern, miss);
-        continue;
+      if constexpr (TRACK_VARIANTS) {
+        // Whether new_hands.Include(pattern.hands), from the words OwnerVariants needs too.
+        const uint64_t cards = pattern.hands.Mask();
+        const uint64_t diff =
+            ((pattern.hands.Low() ^ new_hands.Low()) | (pattern.hands.High() ^ new_hands.High())) &
+            cards;
+        const uint64_t outside = cards & ~new_hands.Mask();
+        if (const uint64_t miss = diff | outside) {
+          if (!(miss & ~candidates) && !(miss & (miss - 1))) variants->See(pattern, miss);
+          continue;
+        }
+      } else {
+        if (!new_hands.Include(pattern.hands)) continue;
       }
       if (new_hands.Equals(pattern.hands)) {
         pattern.bounds = pattern.bounds.Intersect(new_bounds);
       } else {
         ChildList kids{&pattern};
-        Update(kids, new_pattern, variants);
+        Update<TRACK_VARIANTS>(kids, new_pattern, variants);
       }
       return;
     }
@@ -1730,13 +1741,13 @@ class Play {
 #endif
     auto& patterns = new_shape_entry->patterns[seat_to_play];
     // Merging pays only with fewer tricks left; the overhead outweighs it above.
-    if (remaining_tricks > 8) {
-      Pattern::Update(patterns, new_pattern);
+    if (remaining_tricks > 8 || new_pattern.Order() == 0 || patterns.size() == 0 ||
+        patterns[0].Order() > new_pattern.Order()) {
+      Pattern::Update<false>(patterns, new_pattern);
       return {ns_tricks, pattern_cards};
     }
-    OwnerVariants variants(new_pattern.hands, bounds, remaining_tricks, trick->all_cards,
-                           pattern_cards);
-    Pattern::Update(patterns, new_pattern, &variants);
+    OwnerVariants variants(new_pattern.hands, bounds, remaining_tricks, trick->all_cards);
+    Pattern::Update<true>(patterns, new_pattern, &variants);
     // Return the merged pattern's fewer cards, for more general patterns up the tree.
     RelativeHands merged_hands;
     Bounds merged_bounds;
@@ -1745,19 +1756,18 @@ class Play {
       for (;;) {
         Pattern merged(merged_hands, merged_bounds);
         VERBOSE(ShowPattern("merge", merged, trick->shape));
-        Cards merged_cards = merged.GetRankWinners(trick->all_cards);
-        if (merged.Order() == 0) {
-          Pattern::Update(patterns, merged);
+        if (merged.Order() == 0 || patterns[0].Order() > merged.Order()) {
+          Pattern::Update<false>(patterns, merged);
           int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
-          return {ns_tricks_won + bound, merged_cards};
+          return {ns_tricks_won + bound, merged_hands.GetRankWinners(trick->all_cards)};
         }
         OwnerVariants next_variants(merged.hands, merged_bounds, remaining_tricks,
-                                    trick->all_cards, merged_cards);
-        Pattern::Update(patterns, merged, &next_variants);
+                                    trick->all_cards);
+        Pattern::Update<true>(patterns, merged, &next_variants);
         if (!next_variants.Merge(trick->all_cards, trick->shape, beta - ns_tricks_won,
                                  merged_hands, merged_bounds)) {
           int bound = ns_tricks < beta ? merged_bounds.upper : merged_bounds.lower;
-          return {ns_tricks_won + bound, merged_cards};
+          return {ns_tricks_won + bound, merged_hands.GetRankWinners(trick->all_cards)};
         }
       }
     }
