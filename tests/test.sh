@@ -97,7 +97,7 @@ if ! $update; then
   # -s keeps the other seats' hands and shuffles the rest among the named ones.
   original=$($solver -f deals/old/deal.1 -i -m 2 -o)
   for i in 1 2 3; do
-    shuffled=$($solver -f deals/old/deal.1 -i -s WE -d -m 2 | strip_timing)
+    shuffled=$($solver -f deals/old/deal.1 -i -s WE -m 2 | strip_timing)
     if [[ $(head -1 <<< "$shuffled") == $(head -1 <<< "$original") &&
           $(sed -n 3p <<< "$shuffled") == $(sed -n 3p <<< "$original") &&
           $(cards_of <<< "$shuffled") == $(cards_of <<< "$original") ]] &&

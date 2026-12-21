@@ -1,7 +1,5 @@
 // A separate worker (and thus a separate wasm instance/memory) from
-// worker.js, so this feature's discard_suit_bottom-based fast solves --
-// and their approximation-tainted common_bounds_cache/cutoff_cache -- can
-// never be reused by solve_plays()'s exact-precision cache in worker.js.
+// worker.js, so the shuffles never reset worker.js's caches.
 const errors = [];
 
 Module = {
@@ -55,7 +53,7 @@ function runShuffle(hands, rounds, onProgress) {
       // skip it and keep going rather than letting it throw out of runShuffle().
       try {
         const result = Module.shuffle_and_solve(
-          hands.west, hands.north, hands.east, hands.south, seats, /*discard_suit_bottom=*/true);
+          hands.west, hands.north, hands.east, hands.south, seats);
         parseSolveResult(result).forEach((row, r) => {
           for (const d of ['S', 'N', 'W', 'E']) ++counts[d][r][row[d]];
         });
@@ -93,5 +91,5 @@ fetch('solver.wasm')
   .then(response => response.arrayBuffer())
   .then(bytes => {
     simd = WebAssembly.validate(bytes);
-    importScripts('solver.js?v=47badea5');
+    importScripts('solver.js?v=c53a5aaa');
   });

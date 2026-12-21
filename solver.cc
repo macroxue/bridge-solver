@@ -2415,23 +2415,7 @@ class Play {
     if (At<POS>(0)) return hand;
 
     Cards suit_cards = hand.Suit(LeadSuit());
-    if (suit_cards) return suit_cards;
-
-    if (!options.discard_suit_bottom) return hand;
-
-    Cards playable_cards;
-    for (int suit = 0; suit < NUM_SUITS; ++suit) {
-      Cards suit_cards = hand.Suit(suit);
-      if (!suit_cards) continue;
-      if (suit == trump) {
-        playable_cards.Add(suit_cards);
-      } else {
-        // Discard only the bottom card in a suit. It's very rare that discarding
-        // a higher ranked card in the same suit is necessary.
-        playable_cards.Add(suit_cards.Bottom());
-      }
-    }
-    return playable_cards;
+    return suit_cards ? suit_cards : hand;
   }
 
   template <int POS = -1>
@@ -3283,11 +3267,9 @@ int NumTricks(const Deal& deal) { return ToHands(deal).num_tricks(); }
 void ShowCompact(const Deal& deal, int rotation) { ToHands(deal).ShowCompact(rotation); }
 void ShowDetailed(const Deal& deal, int rotation) { ToHands(deal).ShowDetailed(rotation); }
 
-// The deal, trump and discard setting the caches hold entries for; no trump
-// (-1) when they hold none.
+// The deal and trump the caches hold entries for.
 Hands cached_hands;
 int cached_trump = -1;
-bool cached_discard_suit_bottom = false;
 
 void ClearCaches() {
   common_bounds_cache.Reset();
@@ -3296,18 +3278,16 @@ void ClearCaches() {
   cached_trump = -1;
 }
 
-// Keeps the caches while searches stay on the same deal, trump and discard
-// setting, and clears them otherwise. Empty caches aren't cleared again: the
+// Keeps the caches while searches stay on the same deal and trump,
+// and clears them otherwise. Empty caches aren't cleared again: the
 // PGO training run must reset them as often as before, or Vector::clear()'s
 // profile shifts and SearchWithCache() gets ~1% slower.
 void UseCaches(const Hands& hands, int trump) {
   if (cached_trump != -1 &&
-      !(hands.Equals(cached_hands) && trump == cached_trump &&
-        options.discard_suit_bottom == cached_discard_suit_bottom))
+      !(hands.Equals(cached_hands) && trump == cached_trump))
     ClearCaches();
   cached_hands = hands;
   cached_trump = trump;
-  cached_discard_suit_bottom = options.discard_suit_bottom;
 }
 
 void Solve(const Deal& deal, const std::vector<int>& trumps, const std::vector<int>& lead_seats,

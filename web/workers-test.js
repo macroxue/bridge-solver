@@ -58,9 +58,8 @@ test('shuffle-worker.js: counts each declarer\'s tricks for both directions', ()
   const w = loadWorker('shuffle-worker.js');
   const seats = [];
   let round = 0;
-  w.context.Module.shuffle_and_solve = (west, north, east, south, shuffled, discardSuitBottom) => {
+  w.context.Module.shuffle_and_solve = (west, north, east, south, shuffled) => {
     seats.push(shuffled);
-    assert.strictEqual(discardSuitBottom, true);
     // South takes 9 or 10 in NT, alternately; everything else is fixed.
     const nt = 9 + (round++ % 2);
     return `N ${nt} 8 4 5 0 s\nS 6 6 7 7 0 s\nH 6 6 7 7 0 s\nD 6 6 7 7 0 s\nC 6 6 7 7 0 s\n`;

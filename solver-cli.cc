@@ -30,11 +30,10 @@ struct CliOptions {
   // Also sets the search options.
   void Read(int argc, char* argv[]) {
     int c;
-    while ((c = getopt(argc, argv, "c:df:im:oprs:t:D:G:S:")) != -1) {
+    while ((c = getopt(argc, argv, "c:f:im:oprs:t:D:G:S:")) != -1) {
       switch (c) {
         // clang-format off
         case 'c': code = optarg; break;
-        case 'd': options.discard_suit_bottom = true; break;
         case 'f': input_file = optarg; break;
         case 'i': ignore_trump_and_lead = true; break;
         case 'm': show_hands_mask = atoi(optarg); break;
@@ -67,8 +66,7 @@ struct CliOptions {
         "\t               4    Show the deal in expanded format\n"
         "\t-o           Show the deal without solving it.\n"
         "\t-i           Ignore the strain and the leading seat specified in the input file.\n"
-        "\t-t <strain>  Solve for the specified strain, one of {N, S, H, D, C}.\n"
-        "\t-d           Discard only the smallest card in a suit, imprecise but faster.\n");
+        "\t-t <strain>  Solve for the specified strain, one of {N, S, H, D, C}.\n");
     exit(0);
   }
 } cli_options;

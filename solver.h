@@ -19,7 +19,6 @@ struct Options {
   int guess_tricks = -1;             // N/S tricks to try first; -1 guesses from the hands.
   int displaying_depth = -1;         // _DEBUG builds trace the search to this depth.
   int stats_level = 0;               // Show search and cache statistics after each search.
-  bool discard_suit_bottom = false;  // Discard only a suit's lowest card: faster, imprecise.
 };
 extern Options options;
 

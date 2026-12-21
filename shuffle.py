@@ -36,7 +36,7 @@ def get_file_code(path):
 
 
 def solve_once(code, seats):
-    return run(['./solver', '-c', code, '-s', seats, '-d', '-m0'])
+    return run(['./solver', '-c', code, '-s', seats, '-m0'])
 
 
 def show_usage():

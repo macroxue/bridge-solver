@@ -55,16 +55,10 @@ std::string solve(std::string west, std::string north, std::string east, std::st
 }
 
 // Like solve(), but first redeals the given seats' pooled cards among
-// themselves (matching the CLI's `-s <seats>` flag) and, when
-// discard_suit_bottom is set, solves with that speedup -- the web app's
-// Shuffle feature passes true, mirroring shuffle.py's own `-s ... -d`
-// usage. Runs in its own worker/wasm instance, separate from
-// solve()/solve_plays()'s exact-precision caches.
+// themselves (matching the CLI's `-s <seats>` flag).
 std::string shuffle_and_solve(std::string west, std::string north, std::string east,
-                              std::string south, std::string shuffle_seats,
-                              bool discard_suit_bottom) {
+                              std::string south, std::string shuffle_seats) {
   auto deal = ShuffleDeal(CollectDeal(west, north, east, south), shuffle_seats.c_str());
-  options.discard_suit_bottom = discard_suit_bottom;
   return SolveToString(deal);
 }
 

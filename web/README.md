@@ -116,9 +116,8 @@ Shuffle rounds run across a pool of Web Workers, up to half of the
   (elements, URL, timers and workers), so they're tested unchanged.
 - The DD table (`solve`/`solve_plays`) and the shuffle feature
   (`shuffle_and_solve`) each run in their own Web Worker with its own WASM
-  instance — `worker.js` and `shuffle-worker.js` — so the shuffle's
-  approximation caches can never leak into the DD table's exact-precision
-  ones.
+  instance — `worker.js` and `shuffle-worker.js` — so the shuffles never hold
+  up the DD table or reset its caches.
 - Every JS file is loaded with a `?v=<hash>` suffix so browsers never mix a
   stale cached file with fresh ones. `../.githooks/pre-commit` bumps the
   suffixes for staged files, up through every file that references them;
