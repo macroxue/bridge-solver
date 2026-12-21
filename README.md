@@ -102,10 +102,10 @@ Solving a single deal with one thread per strain can be done with `xargs`:
 ```
 echo N S H D C | xargs -n1 -P5 ./solver -if deals/freak/deal.0 -m0 -t
 D 11 11  2  2  0.04 s   4.0 M
-S  8  8  5  5  0.20 s  16.3 M
-H  8  8  5  5  0.56 s  30.7 M
-C  6  6  7  6  0.85 s  41.4 M
-N  7  7  6  5  2.21 s 101.0 M
+S  8  8  5  5  0.18 s  18.2 M
+H  8  8  5  5  0.50 s  31.2 M
+C  6  6  7  6  0.74 s  41.2 M
+N  7  7  6  5  1.84 s  98.3 M
 ```
 
 To get the strains sorted, pipe the previous command to
@@ -257,54 +257,54 @@ GLIBC_TUNABLES=glibc.malloc.hugetlb=1 taskset -c 0 ./run.sh deals/1k
 
 ### Single-core
 
-The solver fully analyzed 1000 random deals (under `deals/1k`) in just 44.0 seconds,
-averaging more than 22 deals per second. Below are time and memory distributions,
-with the time maximum from `deal.310` and the memory maximum from `deal.8`.
+The solver fully analyzed 1000 random deals (under `deals/1k`) in just 41.6 seconds,
+averaging more than 24 deals per second. Below are time and memory distributions,
+with both maximums from `deal.310`.
 
 | Percentile   | 50th | 75th | 90th | 95th | 99th | 99.9th | Max  |
 |--------------|------|------|------|------|------|--------|------|
-| Time (s)     | 0.03 | 0.05 | 0.09 | 0.13 | 0.23 |  0.31  | 0.40 |
-| Memory (MiB) |  3.2 |  5.2 |  6.7 |  8.0 | 12.3 |  19.9  | 20.0 |
+| Time (s)     | 0.03 | 0.05 | 0.09 | 0.12 | 0.23 |  0.30  | 0.38 |
+| Memory (MiB) |  4.0 |  4.0 |  6.0 |  8.0 | 12.0 |  20.2  | 21.9 |
 
 One of the most difficult deals is this symmetric one, with four void suits and
-nobody holding consecutive ranks in any suit. It took the solver a bit over 1 second.
+nobody holding consecutive ranks in any suit. It took the solver 1 second.
 ```
                           ♠ - ♥ Q853 ♦ AJ962 ♣ KT74
   ♠ KT74 ♥ - ♦ Q853 ♣ AJ962                       ♠ Q853 ♥ AJ962 ♦ KT74 ♣ -
                           ♠ AJ962 ♥ KT74 ♦ - ♣ Q853
-N  5  5  5  5  0.62 s  49.1 M
-S  4  4  8  7  0.74 s  49.1 M
-H  8  7  4  4  0.89 s  49.1 M
-D  4  4  7  8  1.02 s  49.1 M
-C  7  8  4  4  1.16 s  49.1 M
+N  5  5  5  5  0.49 s  46.0 M
+S  4  4  8  7  0.61 s  46.0 M
+H  8  7  4  4  0.75 s  46.0 M
+D  4  4  7  8  0.87 s  46.0 M
+C  7  8  4  4  1.00 s  46.0 M
 ```
 
 An even more freakish deal with each player holding only two suits made the solver
-work hard for less than 6 seconds!
+work hard for less than 5 seconds!
 ```
                           ♠ KJ9753 ♥ - ♦ AQT8642 ♣ -
   ♠ AQT8642 ♥ KJ9753 ♦ - ♣ -                       ♠ - ♥ - ♦ KJ9753 ♣ AQT8642
                           ♠ - ♥ AQT8642 ♦ - ♣ KJ9753
-N  7  7  7  7  3.21 s  55.9 M
-S  6  6  7  7  3.65 s  55.9 M
-H  7  7  6  6  4.48 s  55.9 M
-D  7  7  6  6  5.31 s  55.9 M
-C  6  6  7  7  5.70 s  55.9 M
+N  7  7  7  7  2.65 s  55.2 M
+S  6  6  7  7  3.01 s  55.2 M
+H  7  7  6  6  3.69 s  55.2 M
+D  7  7  6  6  4.33 s  55.2 M
+C  6  6  7  7  4.68 s  55.2 M
 ```
 
 A new champion has emerged when North and South switch hands in the symmetric
 three-suited deal above. This simple change surprisingly increases the solving
-time by about 19x and the memory usage by about 13x, overwhelmingly just
+time by about 17x and the memory usage by about 13x, overwhelmingly just
 for NT contracts.
 ```
                           ♠ AJ962 ♥ KT74 ♦ - ♣ Q853
   ♠ KT74 ♥ - ♦ Q853 ♣ AJ962                       ♠ Q853 ♥ AJ962 ♦ KT74 ♣ -
                           ♠ - ♥ Q853 ♦ AJ962 ♣ KT74
-N  7  7  7  7 21.76 s 647.5 M
-S  4  4  7  7 21.90 s 647.5 M
-H  7  7  4  4 22.00 s 647.5 M
-D  4  4  7  7 22.10 s 647.5 M
-C  7  7  4  4 22.24 s 647.5 M
+N  7  7  7  7 16.80 s 576.1 M
+S  4  4  7  7 16.92 s 576.1 M
+H  7  7  4  4 17.02 s 576.1 M
+D  4  4  7  7 17.10 s 576.1 M
+C  7  7  4  4 17.23 s 576.1 M
 ```
 
 ### Multi-core
@@ -314,8 +314,8 @@ The solver is single-threaded, so multiple instances of the solver are running i
 
 | # Cores   |    1 |    2 |    4 |    8 |   16 |
 |-----------|------|------|------|------|------|
-| Time (s)  | 44.0 | 25.4 | 13.1 |  8.2 |  6.9 |
-| Speed-up  |  1.0 |  1.7 |  3.4 |  5.4 |  6.4 |
+| Time (s)  | 41.6 | 23.7 | 12.3 |  7.7 |  6.4 |
+| Speed-up  |  1.0 |  1.8 |  3.4 |  5.4 |  6.5 |
 
 The scaling is decent up to 8 cores. 16 cores give small additional speed-up as the cores
 are SMT threads rather than physical cores.
@@ -338,7 +338,7 @@ wider than the gap between DDS and bcalc.
 ![5k.log](https://github.com/macroxue/bridge-solver/blob/master/comparison/5k_deals.log.png)
 
 **Dec 2026 update**: This solver has improved a lot since the above comparison.
-Now it's 3.60x faster than DDS 2.9 on the deals/1k set, when both are pinned to a core
+Now it's 3.80x faster than DDS 2.9 on the deals/1k set, when both are pinned to a core
 (two hyperthreads) and using huge pages.
 
 ## License
