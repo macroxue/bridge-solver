@@ -811,27 +811,41 @@ struct Bounds {
   bool Cutoff(int beta) const { return lower >= beta || upper < beta; }
 };
 
-// Free-list pool for Vector<T>'s backing storage: one LIFO list per
-// power-of-two capacity, refilled in SLAB_SIZE slabs and never freed.
+// Bump-allocated slab pool with per-search LIFO reuse for Vector<T>'s backing
+// storage. During a search, freed blocks go onto a per-class free list for
+// immediate reuse; ClearCaches() resets all cursors in O(1) so the next search
+// allocates sequentially from hot slabs without chasing cold free-list pointers.
 template <class T>
 class VectorPool {
  public:
   static char* Allocate(int size_class) {
     STATS(++alloc_calls[size_class]);
-    char*& head = free_lists[size_class];
-    if (!head) {
-      STATS(++miss_calls[size_class]);
-      Refill(size_class);
+    if (char* block = free_lists[size_class]) {
+      free_lists[size_class] = *reinterpret_cast<char**>(block);
+      return block;
     }
-    char* block = head;
-    head = *reinterpret_cast<char**>(block);
-    return block;
+    const size_t block_bytes = (size_t{1} << size_class) * sizeof(T);
+    char* p = cur[size_class];
+    if (p < end[size_class]) {
+      cur[size_class] = p + block_bytes;
+      return p;
+    }
+    STATS(++miss_calls[size_class]);
+    return AllocateFromNextSlab(size_class, block_bytes);
   }
 
   static void Deallocate(char* block, int size_class) {
     char*& head = free_lists[size_class];
     *reinterpret_cast<char**>(block) = head;
     head = block;
+  }
+
+  static void Reset() {
+    for (int i = 0; i < 16; ++i) {
+      free_lists[i] = nullptr;
+      slab_idx[i] = 0;
+      cur[i] = end[i] = nullptr;
+    }
   }
 
   static void ShowStatistics() {
@@ -850,24 +864,31 @@ class VectorPool {
  private:
   static constexpr size_t SLAB_SIZE = 8192;
 
-  // One allocation for a full slab, amortizing the malloc call across all of them.
-  static void Refill(int size_class) {
-    size_t block_bytes = (1ULL << size_class) * sizeof(T);
+  __attribute__((noinline)) static char* AllocateFromNextSlab(int size_class, size_t block_bytes) {
     size_t num_blocks = SLAB_SIZE / block_bytes;
     if (num_blocks == 0) num_blocks = 1;
-    // 64-byte aligned so a 32-byte Pattern never straddles a cache line.
-    char* slab = static_cast<char*>(TableArena::Allocate(num_blocks * block_bytes));
-    char*& head = free_lists[size_class];
-    for (size_t i = 0; i < num_blocks; ++i) {
-      char* block = slab + i * block_bytes;
-      *reinterpret_cast<char**>(block) = head;
-      head = block;
+    size_t slab_bytes = num_blocks * block_bytes;
+    char* slab;
+    if (slab_idx[size_class] < slabs[size_class].size()) {
+      slab = slabs[size_class][slab_idx[size_class]++];
+    } else {
+      // 64-byte aligned so a 32-byte Pattern never straddles a cache line.
+      slab = static_cast<char*>(TableArena::Allocate(slab_bytes));
+      slabs[size_class].push_back(slab);
+      ++slab_idx[size_class];
     }
+    cur[size_class] = slab + block_bytes;
+    end[size_class] = slab + slab_bytes;
+    return slab;
   }
 
   static inline uint64_t alloc_calls[16] = {};
   static inline uint64_t miss_calls[16] = {};
   static inline char* free_lists[16] = {};
+  static inline char* cur[16] = {};
+  static inline char* end[16] = {};
+  static inline size_t slab_idx[16] = {};
+  static inline std::vector<char*> slabs[16];
 };
 
 template <class T>
@@ -884,6 +905,12 @@ class Vector {
     items = nullptr;
   }
 
+  // Drops the vector when the whole VectorPool is being Reset() in bulk.
+  void ResetFast() {
+    count = capacity = 0;
+    items = nullptr;
+  }
+
   void resize(size_t new_size) {
     if (capacity < new_size) Reserve(new_size);
     memset(items + count * sizeof(T), 0, (new_size - count) * sizeof(T));
@@ -896,10 +923,51 @@ class Vector {
     ++count;
   }
 
+  // Copies a single item byte-wise (32-byte AVX2 move for 32-byte Pattern).
+  static void CopyItem(char* dst, const char* src) {
+#ifdef __AVX2__
+    if constexpr (sizeof(T) == 32) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst),
+                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+      return;
+    }
+#endif
+    memcpy(dst, src, sizeof(T));
+  }
+
   // Moves the items in [pos, end) up by one; item `end` must not own anything.
   void ShiftUp(size_t pos, size_t end) {
     for (size_t i = end; i > pos; --i)
-      memcpy(items + i * sizeof(T), items + (i - 1) * sizeof(T), sizeof(T));
+      CopyItem(items + i * sizeof(T), items + (i - 1) * sizeof(T));
+  }
+
+  // Inserts `item` at `pos`, keeping items [0, pos) and [pos, kept) (shifting the
+  // latter up by one) and setting size to `kept + 1`. When growing, copies each
+  // item once instead of copying all items in Reserve() and shifting [pos, kept)
+  // a second time.
+  void InsertAt(size_t pos, size_t kept, T& item) {
+    if (kept == capacity) {
+      int size_class = kept < 2 ? 1 : 32 - __builtin_clz((unsigned)kept);
+      char* new_items = VectorPool<T>::Allocate(size_class);
+      if (kept <= 8) {
+        for (size_t i = 0; i < pos; ++i)
+          CopyItem(new_items + i * sizeof(T), items + i * sizeof(T));
+        for (size_t i = pos; i < kept; ++i)
+          CopyItem(new_items + (i + 1) * sizeof(T), items + i * sizeof(T));
+      } else {
+        if (pos) memcpy(new_items, items, pos * sizeof(T));
+        if (kept > pos)
+          memcpy(new_items + (pos + 1) * sizeof(T), items + pos * sizeof(T),
+                 (kept - pos) * sizeof(T));
+      }
+      if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
+      items = new_items;
+      capacity = 1 << size_class;
+    } else {
+      ShiftUp(pos, kept);
+    }
+    (*this)[pos].MoveFrom(item);
+    count = kept + 1;
   }
 
   size_t size() const { return count; }
@@ -919,13 +987,14 @@ class Vector {
   }
 
   void Reserve(size_t new_size) {
-    int size_class = new_size <= 1 ? 0 : 32 - __builtin_clz((unsigned)new_size - 1);
+    // Minimum capacity 2 (64 bytes = one cache line for 32-byte Pattern).
+    int size_class = new_size <= 2 ? 1 : 32 - __builtin_clz((unsigned)new_size - 1);
     char* new_items = VectorPool<T>::Allocate(size_class);
-    // Most vectors are short: fixed-size memcpy()s inline to a few moves, while a
+    // Most vectors are short: fixed-size copies inline to a few moves, while a
     // variable-size one is a libc call.
     if (count <= 8)
       for (size_t i = 0; i < count; ++i)
-        memcpy(new_items + i * sizeof(T), items + i * sizeof(T), sizeof(T));
+        CopyItem(new_items + i * sizeof(T), items + i * sizeof(T));
     else
       memcpy(new_items, items, count * sizeof(T));
     if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
@@ -1046,10 +1115,7 @@ class ChildPool {
     static const Vector<Pattern> empty;  // not in the pool: Reset() can run before any chunk
     return empty;
   }
-  static void Reset() {
-    for (uint32_t i = 1; i < count; ++i) At(i)->clear();
-    count = capacity ? 1 : 0;
-  }
+  static void Reset() { count = capacity ? 1 : 0; }
 
  private:
   static Vector<Pattern>* At(uint32_t i) { return &chunks[i / CHUNK][i % CHUNK]; }
@@ -1206,13 +1272,9 @@ struct Pattern {
       }
     }
     if (!sorted && new_pattern.child) Sort(ChildPool::Get(new_pattern.child));
-    // Shift the kept patterns one slot back and put the new pattern at pos.
-    // Slot kept owns nothing, so it can be overwritten byte-wise like the relocation in
-    // Vector::Reserve().
-    if (kept == n) patterns.push_back_uninitialized();
-    patterns.ShiftUp(pos, kept);
-    patterns[pos].MoveFrom(new_pattern);
-    while (patterns.size() > kept + 1) patterns.pop_back();
+    // Shift the kept patterns one slot back and put the new pattern at pos,
+    // growing in a single copy if needed.
+    patterns.InsertAt(pos, kept, new_pattern);
   }
 
   static void Sort(Vector<Pattern>& patterns) {
@@ -1304,7 +1366,7 @@ struct alignas(64) ShapeEntry {
 
   void Reset(uint64_t hash_in) {
     hash = hash_in;
-    for (int s = 0; s < NUM_SEATS; ++s) patterns[s].clear();
+    for (int s = 0; s < NUM_SEATS; ++s) patterns[s].ResetFast();
 #ifdef _DEBUG
     shape = Shape();
 #endif
@@ -3113,6 +3175,7 @@ bool cached_discard_suit_bottom = false;
 void ClearCaches() {
   common_bounds_cache.Reset();
   ChildPool::Reset();
+  VectorPool<Pattern>::Reset();
   cutoff_cache.Reset();
   cached_trump = -1;
 }
