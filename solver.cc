@@ -2173,8 +2173,8 @@ class Play {
 
   template <bool SUIT_CONTRACT>
   void Lead(Cards playable_cards) {
-    Cards good_leads, high_leads, high_leads_low, leads, bad_leads, trump_leads, ruff_leads,
-        void_leads;
+    Cards good_leads, high_leads, high_leads_low, leads_low, leads, bad_leads, trump_leads,
+        ruff_leads, void_leads;
     auto pd_hand = hands[Partner()];
     auto lho_hand = hands[LeftHandOpp()], rho_hand = hands[RightHandOpp()];
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
@@ -2242,9 +2242,11 @@ class Play {
         void_leads.Add(my_suit.Bottom());
         continue;
       }
-      // Nothing special.
-      leads.Add(my_suit.Top());
-      leads.Add(my_suit.Bottom());
+      // Nothing special. Low first toward partner's A or guarded K.
+      auto& suit_leads =
+          pd_suit.Include(a) || (pd_suit.Include(k) && pd_suit.Size() >= 2) ? leads_low : leads;
+      suit_leads.Add(my_suit.Top());
+      suit_leads.Add(my_suit.Bottom());
     }
     if (SUIT_CONTRACT) {
       if (ruff_leads) {
@@ -2263,6 +2265,10 @@ class Play {
     if (high_leads) {
       ordered_cards.AddCards(high_leads);
       playable_cards.Remove(high_leads);
+    }
+    if (leads_low) {
+      ordered_cards.AddReversedCards(leads_low);
+      playable_cards.Remove(leads_low);
     }
     if (leads) {
       ordered_cards.AddCards(leads);
