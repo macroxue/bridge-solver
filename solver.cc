@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#if (defined(__linux__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
 #include <sys/mman.h>
 #endif
 
@@ -573,6 +573,17 @@ class RelativeHands {
   uint64_t Low() const { return low; }
   uint64_t High() const { return high; }
   uint64_t Mask() const { return cards; }
+  // Bits 52..63 of `low` belong to no card and are masked off by `cards` in every
+  // comparison, so Pattern stores its order (bits 56..63) and child capacity class
+  // (bits 52..55) there.
+  uint8_t Order() const { return uint8_t(low >> 56); }
+  uint8_t CapClass() const { return uint8_t((low >> 52) & 0xf); }
+  void SetTags(uint8_t order, uint8_t cap_class) {
+    low = (low & 0x000fffffffffffffULL) | (uint64_t(order) << 56) | (uint64_t(cap_class) << 52);
+  }
+  void SetCapClass(uint8_t cap_class) {
+    low = (low & 0xff0fffffffffffffULL) | (uint64_t(cap_class) << 52);
+  }
   // The seat holding card `number`, which must be one of these cards.
   int SeatOf(int number) const { return (low >> number & 1) + (high >> number & 1) * 2; }
 
@@ -613,15 +624,45 @@ class RelativeHands {
   uint64_t low, high, cards;
 };
 
-// Cache tables, then pool slabs, share one 2 MB huge page while they fit: one
-// page fault per process instead of hundreds for 4 KB pages. Freed memory
-// isn't reused.
+// On 32-bit targets (including WebAssembly), a char* fits directly in a 32-bit
+// Pattern::child_offset, so slabs are allocated on demand from the heap with no
+// upfront arena reservation. On 64-bit Linux/macOS, initial cache tables (1 MB)
+// and all VectorPool slabs share one 2 MB-aligned, THP-backed 4 GiB mmap arena
+// (zero physical pages until touched): typical deals stay on the first 2 MB
+// huge page, while larger deals grow seamlessly across 4 GiB with 32-bit
+// 4-byte-unit offsets from Base().
 class TableArena {
  public:
+#if defined(__EMSCRIPTEN__) || UINTPTR_MAX <= 0xffffffffu
   static void* Allocate(size_t bytes) {
     bytes = (bytes + 63) & ~size_t(63);
-    char* base = Base();
-    if (base && used + bytes <= SIZE) {
+    return ::operator new(bytes, std::align_val_t(64));
+  }
+
+  static char* AllocateSlab(size_t bytes) {
+    bytes = (bytes + 63) & ~size_t(63);
+    return static_cast<char*>(::operator new(bytes, std::align_val_t(64)));
+  }
+
+  static void Free(void* p) { ::operator delete(p, std::align_val_t(64)); }
+
+  static char* FromOffset(uint32_t offset) { return reinterpret_cast<char*>(uintptr_t(offset)); }
+  static uint32_t ToOffset(const char* p) {
+    static_assert(sizeof(void*) <= 4, "direct child pointer requires 32-bit pointers");
+    return uint32_t(reinterpret_cast<uintptr_t>(p));
+  }
+#else
+  static constexpr size_t HUGE_PAGE = 2 << 20;
+  static constexpr size_t ARENA_BYTES = size_t(4) << 30;  // 4 GiB virtual
+
+  static char* Base() { return base; }
+
+  // For cache tables: shares the first 2 MB huge page while it fits; resized
+  // tables fall back to the heap so old tables can be freed on Resize().
+  static void* Allocate(size_t bytes) {
+    if (!base) base = Init();
+    bytes = (bytes + 63) & ~size_t(63);
+    if (base && used + bytes <= HUGE_PAGE) {
       void* p = base + used;
       used += bytes;
       return p;
@@ -629,28 +670,50 @@ class TableArena {
     return ::operator new(bytes, std::align_val_t(64));
   }
 
+  // For VectorPool slabs: always carved from the single contiguous arena so
+  // every Pattern block has a 32-bit offset from Base().
+  static char* AllocateSlab(size_t bytes) {
+    if (!base) base = Init();
+    bytes = (bytes + 63) & ~size_t(63);
+    CHECK(base && used + bytes <= ARENA_BYTES);
+    char* p = base + used;
+    used += bytes;
+    return p;
+  }
+
   static void Free(void* p) {
-    char* base = Base();
-    if (base && p >= base && p < base + SIZE) return;
+    if (base && p >= base && p < base + ARENA_BYTES) return;
     ::operator delete(p, std::align_val_t(64));
   }
 
+  static char* FromOffset(uint32_t offset) { return base + (uint64_t(offset) << 2); }
+  static uint32_t ToOffset(const char* p) { return uint32_t((p - base) >> 2); }
+
  private:
-  static char* Base() {
-#if defined(__linux__) && !defined(__EMSCRIPTEN__)
-    static char* base = [] {
-      auto* p = static_cast<char*>(aligned_alloc(SIZE, SIZE));
-      if (p) madvise(p, SIZE, MADV_HUGEPAGE);
-      return p;
-    }();
-    return base;
+  static char* Init() {
+#if defined(__linux__) || defined(__APPLE__)
+    const int flags = MAP_PRIVATE | MAP_ANONYMOUS
+#ifdef MAP_NORESERVE
+                      | MAP_NORESERVE
+#endif
+        ;
+    // Over-reserve by one huge page so we can align Base() to a 2 MB boundary.
+    void* raw = mmap(nullptr, ARENA_BYTES + HUGE_PAGE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    assert(raw != MAP_FAILED);
+    uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + HUGE_PAGE - 1) & ~(HUGE_PAGE - 1);
+    char* p = reinterpret_cast<char*>(aligned);
+#ifdef MADV_HUGEPAGE
+    madvise(p, ARENA_BYTES, MADV_HUGEPAGE);
+#endif
+    return p;
 #else
-    return nullptr;
+    return static_cast<char*>(::operator new(size_t(256) << 20, std::align_val_t(64)));
 #endif
   }
 
-  static constexpr size_t SIZE = 2 << 20;
-  static inline size_t used = 0;
+  static inline char* base = nullptr;
+  static inline size_t used = 64;  // offset 0 reserved for empty/null
+#endif
 };
 
 template <class Entry>
@@ -812,9 +875,10 @@ struct Bounds {
 };
 
 // Bump-allocated slab pool with per-search LIFO reuse for Vector<T>'s backing
-// storage. During a search, freed blocks go onto a per-class free list for
-// immediate reuse; ClearCaches() resets all cursors in O(1) so the next search
-// allocates sequentially from hot slabs without chasing cold free-list pointers.
+// storage, carved from a single contiguous virtual reservation so any block can
+// be addressed by a 32-bit offset in 4-byte units (`base + (offset << 2)`).
+// ClearCaches() resets all cursors in O(1) so the next search allocates
+// sequentially from hot slabs without chasing cold free-list pointers.
 template <class T>
 class VectorPool {
  public:
@@ -839,6 +903,9 @@ class VectorPool {
     *reinterpret_cast<char**>(block) = head;
     head = block;
   }
+
+  static char* FromOffset(uint32_t offset) { return TableArena::FromOffset(offset); }
+  static uint32_t ToOffset(const char* p) { return TableArena::ToOffset(p); }
 
   static void Reset() {
     for (int i = 0; i < 16; ++i) {
@@ -872,8 +939,9 @@ class VectorPool {
     if (slab_idx[size_class] < slabs[size_class].size()) {
       slab = slabs[size_class][slab_idx[size_class]++];
     } else {
-      // 64-byte aligned so a 32-byte Pattern never straddles a cache line.
-      slab = static_cast<char*>(TableArena::Allocate(slab_bytes));
+      // 64-byte aligned inside TableArena so a 32-byte Pattern never straddles
+      // a cache line and any block has a 32-bit offset from TableArena::Base().
+      slab = TableArena::AllocateSlab(slab_bytes);
       slabs[size_class].push_back(slab);
       ++slab_idx[size_class];
     }
@@ -1095,75 +1163,41 @@ class OwnerVariants {
   char best[TOTAL_CARDS][NUM_SEATS];
 };
 
-// 80+% of patterns have no subpatterns, so a 12-byte Vector embedded in every one of them is
-// mostly dead weight. The lists live here instead and a pattern holds a 4-byte handle, 0 for
-// none. That keeps Pattern at 32 bytes: two to a cache line and never straddling one, where 40
-// bytes straddles on half of all patterns.
-class ChildPool {
- public:
-  // Chunked, so a list's address never moves: Update() holds references to a child list while
-  // recursing, and recursion can acquire another handle.
-  static const uint32_t CHUNK = 1 << 12;
-
-  static uint32_t Acquire() {
-    if (count >= capacity) AddChunk();
-    new (At(count)) Vector<Pattern>();
-    return count++;
-  }
-  static Vector<Pattern>& Get(uint32_t handle) { return *At(handle); }
-  static const Vector<Pattern>& Empty() {
-    static const Vector<Pattern> empty;  // not in the pool: Reset() can run before any chunk
-    return empty;
-  }
-  static void Reset() { count = capacity ? 1 : 0; }
-
- private:
-  static Vector<Pattern>* At(uint32_t i) { return &chunks[i / CHUNK][i % CHUNK]; }
-
-  static void AddChunk() {
-    CHECK(num_chunks < MAX_CHUNKS);
-    chunks[num_chunks++] =
-        static_cast<Vector<Pattern>*>(TableArena::Allocate(CHUNK * sizeof(Vector<Pattern>)));
-    CHECK(chunks[num_chunks - 1] != nullptr);
-    capacity += CHUNK;
-    if (count == 0) {
-      new (At(0)) Vector<Pattern>();  // handle 0 is unused
-      count = 1;
-    }
-  }
-  static const int MAX_CHUNKS = 4096;
-  static Vector<Pattern>* chunks[MAX_CHUNKS];
-  static int num_chunks;
-  static uint32_t count, capacity;
-};
-Vector<Pattern>* ChildPool::chunks[ChildPool::MAX_CHUNKS];
-int ChildPool::num_chunks = 0;
-uint32_t ChildPool::count = 0, ChildPool::capacity = 0;
-
+// Subpatterns are stored directly in VectorPool<Pattern> and addressed from
+// their parent Pattern by `child_count` + `child_offset` (a 32-bit offset in
+// 4-byte units from the pool's contiguous arena). `order` and `child_cap_class`
+// live in the unused top 12 bits of `hands.low` (masked out by `cards`), keeping
+// Pattern at 32 bytes (two to a cache line) with zero ChildPool indirection.
 struct Pattern {
   RelativeHands hands;
   Bounds bounds;
-  uint16_t order;
-  uint32_t child;  // index into ChildPool, 0 for no subpatterns
+  uint16_t child_count;
+  uint32_t child_offset;  // 0 for no subpatterns; else 4-byte unit offset in VectorPool<Pattern>
 #ifdef _DEBUG
   mutable uint16_t hits, cuts;
 #endif
 
-  const Vector<Pattern>& Children() const {
-    return child ? ChildPool::Get(child) : ChildPool::Empty();
+  uint8_t Order() const { return hands.Order(); }
+
+  Pattern* ChildrenData() {
+    return reinterpret_cast<Pattern*>(VectorPool<Pattern>::FromOffset(child_offset));
   }
-  // The list to add to, created on first use.
-  Vector<Pattern>& MutableChildren() {
-    if (!child) child = ChildPool::Acquire();
-    return ChildPool::Get(child);
-  }
-  void DropChildren() {
-    if (child) ChildPool::Get(child).clear();
-    child = 0;
+  const Pattern* ChildrenData() const {
+    return reinterpret_cast<const Pattern*>(VectorPool<Pattern>::FromOffset(child_offset));
   }
 
-  Pattern(const RelativeHands& hands = RelativeHands(), Bounds bounds = Bounds())
-      : hands(hands), bounds(bounds), order(hands.Size()), child(0) {
+  void DropChildren() {
+    if (child_offset)
+      VectorPool<Pattern>::Deallocate(VectorPool<Pattern>::FromOffset(child_offset),
+                                      hands.CapClass());
+    child_count = 0;
+    child_offset = 0;
+    hands.SetCapClass(0);
+  }
+
+  Pattern(const RelativeHands& hands_in = RelativeHands(), Bounds bounds = Bounds())
+      : hands(hands_in), bounds(bounds), child_count(0), child_offset(0) {
+    hands.SetTags(uint8_t(hands_in.Size()), 0);
     STATS(hits = cuts = 0);
   }
 
@@ -1171,17 +1205,95 @@ struct Pattern {
   // owns are overwritten, not freed.
   void MoveFrom(Pattern& p) {
     memcpy((void*)this, (void*)&p, sizeof(Pattern));
-    p.child = 0;
+    p.child_count = 0;
+    p.child_offset = 0;
+    p.hands.SetCapClass(0);
   }
 
   void swap(Pattern& p) {
     std::swap(hands, p.hands);
     std::swap(bounds, p.bounds);
-    std::swap(order, p.order);
-    std::swap(child, p.child);
+    std::swap(child_count, p.child_count);
+    std::swap(child_offset, p.child_offset);
     STATS(std::swap(hits, p.hits));
     STATS(std::swap(cuts, p.cuts));
   }
+
+  // Lightweight view of a Pattern's inline child list, matching Vector<Pattern>'s interface.
+  struct ChildList {
+    Pattern* owner;
+
+    size_t size() const { return owner->child_count; }
+    uint16_t capacity() const {
+      return owner->child_offset ? uint16_t(1u << owner->hands.CapClass()) : 0;
+    }
+    Pattern* data() { return owner->ChildrenData(); }
+    const Pattern* data() const { return owner->ChildrenData(); }
+    Pattern& operator[](size_t i) { return data()[i]; }
+    const Pattern& operator[](size_t i) const { return data()[i]; }
+    Pattern& back() { return data()[owner->child_count - 1]; }
+
+    void Reserve(size_t new_size) {
+      int size_class = new_size <= 2 ? 1 : 32 - __builtin_clz((unsigned)new_size - 1);
+      char* new_items = VectorPool<Pattern>::Allocate(size_class);
+      char* old_items = reinterpret_cast<char*>(data());
+      size_t count = owner->child_count;
+      if (count <= 8)
+        for (size_t i = 0; i < count; ++i)
+          Vector<Pattern>::CopyItem(new_items + i * sizeof(Pattern),
+                                    old_items + i * sizeof(Pattern));
+      else
+        memcpy(new_items, old_items, count * sizeof(Pattern));
+      if (owner->child_offset)
+        VectorPool<Pattern>::Deallocate(old_items, owner->hands.CapClass());
+      owner->child_offset = VectorPool<Pattern>::ToOffset(new_items);
+      owner->hands.SetCapClass(size_class);
+    }
+
+    void push_back_uninitialized() {
+      if (owner->child_count == capacity()) Reserve(size_t(owner->child_count) + 1);
+      ++owner->child_count;
+    }
+
+    void resize(size_t new_size) {
+      if (capacity() < new_size) Reserve(new_size);
+      memset(reinterpret_cast<char*>(data()) + owner->child_count * sizeof(Pattern), 0,
+             (new_size - owner->child_count) * sizeof(Pattern));
+      owner->child_count = new_size;
+    }
+
+    void InsertAt(size_t pos, size_t kept, Pattern& item) {
+      if (kept == capacity()) {
+        int size_class = kept < 2 ? 1 : 32 - __builtin_clz((unsigned)kept);
+        char* new_items = VectorPool<Pattern>::Allocate(size_class);
+        char* old_items = reinterpret_cast<char*>(data());
+        if (kept <= 8) {
+          for (size_t i = 0; i < pos; ++i)
+            Vector<Pattern>::CopyItem(new_items + i * sizeof(Pattern),
+                                      old_items + i * sizeof(Pattern));
+          for (size_t i = pos; i < kept; ++i)
+            Vector<Pattern>::CopyItem(new_items + (i + 1) * sizeof(Pattern),
+                                      old_items + i * sizeof(Pattern));
+        } else {
+          if (pos) memcpy(new_items, old_items, pos * sizeof(Pattern));
+          if (kept > pos)
+            memcpy(new_items + (pos + 1) * sizeof(Pattern), old_items + pos * sizeof(Pattern),
+                   (kept - pos) * sizeof(Pattern));
+        }
+        if (owner->child_offset)
+          VectorPool<Pattern>::Deallocate(old_items, owner->hands.CapClass());
+        owner->child_offset = VectorPool<Pattern>::ToOffset(new_items);
+        owner->hands.SetCapClass(size_class);
+      } else {
+        char* items = reinterpret_cast<char*>(data());
+        for (size_t i = kept; i > pos; --i)
+          Vector<Pattern>::CopyItem(items + i * sizeof(Pattern),
+                                    items + (i - 1) * sizeof(Pattern));
+      }
+      data()[pos].MoveFrom(item);
+      owner->child_count = kept + 1;
+    }
+  };
 
 #ifdef __SSE4_1__
   using Position = __m128i;
@@ -1193,15 +1305,14 @@ struct Pattern {
   __attribute__((always_inline)) static const Pattern* Lookup(const Vector<Pattern>& patterns,
                                                               const RelativeHands& hands,
                                                               int beta) {
-    return Scan(patterns, hands.Planes(), beta);
+    return Scan(patterns.data(), patterns.size(), hands.Planes(), beta);
   }
 
-  // The scan of a pattern list, walking a pointer: every step is one addition, where indexing
-  // recomputed the byte offset from the index.
-  __attribute__((always_inline)) static const Pattern* Scan(const Vector<Pattern>& patterns,
+  // The scan of a pattern list, walking a pointer directly into the arena with
+  // zero ChildPool indirection on subpattern descent.
+  __attribute__((always_inline)) static const Pattern* Scan(const Pattern* p, size_t n,
                                                             Position position, int beta) {
-    const Pattern* p = patterns.data();
-    const Pattern* const end = p + patterns.size();
+    const Pattern* const end = p + n;
     for (; p < end; ++p) {
       if (!p->hands.Matches(position)) continue;
       STATS(++p->hits);
@@ -1209,34 +1320,34 @@ struct Pattern {
         STATS(++p->cuts);
         return p;
       }
-      if (p->child == 0) continue;
-      if (auto* best = Lookup(ChildPool::Get(p->child), position, beta)) return best;
+      if (p->child_count == 0) continue;
+      if (auto* best = Lookup(p->ChildrenData(), p->child_count, position, beta)) return best;
     }
     return nullptr;
   }
 
   // The first pattern, going down into the subpatterns of each pattern before the next one,
   // that has the position's cards and bounds deciding `beta`. The position stays in a register.
-  __attribute__((noinline)) static const Pattern* Lookup(const Vector<Pattern>& patterns,
+  __attribute__((noinline)) static const Pattern* Lookup(const Pattern* p, size_t n,
                                                          Position position, int beta) {
-    return Scan(patterns, position, beta);
+    return Scan(p, n, position, beta);
   }
 
   // Patterns are sorted by order, most generic first. Shows `variants` the patterns compared
   // on the way down.
-  static void Update(Vector<Pattern>& patterns, Pattern& new_pattern,
-                     OwnerVariants* variants = nullptr) {
+  template <class List>
+  static void Update(List& patterns, Pattern& new_pattern, OwnerVariants* variants = nullptr) {
     size_t n = patterns.size(), pos = 0;
     // Local copies: the compiler can't prove new_pattern is disjoint from
     // patterns, so it would reload these on every comparison.
     const RelativeHands new_hands = new_pattern.hands;
-    const uint16_t new_order = new_pattern.order;
+    const uint8_t new_order = new_pattern.Order();
     const Bounds new_bounds = new_pattern.bounds;
     // A variant differs from the new pattern only in one candidate's seat. Without variants,
     // no pattern passes.
     const uint64_t candidates = variants ? variants->Candidates() : 0;
     // Go under the most generic pattern including the new one.
-    for (; pos < n && patterns[pos].order <= new_order; ++pos) {
+    for (; pos < n && patterns[pos].Order() <= new_order; ++pos) {
       auto& pattern = patterns[pos];
       // Whether new_hands.Include(pattern.hands), from the words OwnerVariants needs too.
       const uint64_t cards = pattern.hands.Mask();
@@ -1248,10 +1359,12 @@ struct Pattern {
         if (!(miss & ~candidates) && !(miss & (miss - 1))) variants->See(pattern, miss);
         continue;
       }
-      if (new_hands.Equals(pattern.hands))
+      if (new_hands.Equals(pattern.hands)) {
         pattern.bounds = pattern.bounds.Intersect(new_bounds);
-      else
-        Update(pattern.MutableChildren(), new_pattern, variants);
+      } else {
+        ChildList kids{&pattern};
+        Update(kids, new_pattern, variants);
+      }
       return;
     }
     // Adopt more specific patterns, dropping those with no tighter bounds but
@@ -1264,31 +1377,41 @@ struct Pattern {
         if (kept != i) patterns[kept].MoveFrom(pattern);
         ++kept;
       } else if (pattern.bounds.Include(new_bounds)) {
-        sorted &= pattern.child == 0;
-        if (pattern.child) Append(new_pattern.MutableChildren(), ChildPool::Get(pattern.child));
+        sorted &= pattern.child_count == 0;
+        if (pattern.child_count) {
+          ChildList dst{&new_pattern}, src{&pattern};
+          Append(dst, src);
+        }
         pattern.DropChildren();
       } else {
-        Append(new_pattern.MutableChildren(), pattern);
+        ChildList dst{&new_pattern};
+        Append(dst, pattern);
       }
     }
-    if (!sorted && new_pattern.child) Sort(ChildPool::Get(new_pattern.child));
+    if (!sorted && new_pattern.child_count) {
+      ChildList kids{&new_pattern};
+      Sort(kids);
+    }
     // Shift the kept patterns one slot back and put the new pattern at pos,
     // growing in a single copy if needed.
     patterns.InsertAt(pos, kept, new_pattern);
   }
 
-  static void Sort(Vector<Pattern>& patterns) {
+  template <class List>
+  static void Sort(List& patterns) {
     for (size_t i = 1; i < patterns.size(); ++i)
-      for (size_t j = i; j > 0 && patterns[j - 1].order > patterns[j].order; --j)
+      for (size_t j = i; j > 0 && patterns[j - 1].Order() > patterns[j].Order(); --j)
         patterns[j].swap(patterns[j - 1]);
   }
 
-  static void Append(Vector<Pattern>& patterns, Pattern& new_pattern) {
+  template <class List>
+  static void Append(List& patterns, Pattern& new_pattern) {
     patterns.push_back_uninitialized();
     patterns.back().MoveFrom(new_pattern);
   }
 
-  static void Append(Vector<Pattern>& patterns, Vector<Pattern>& new_patterns) {
+  template <class List1, class List2>
+  static void Append(List1& patterns, List2& new_patterns) {
     auto new_size = new_patterns.size();
     if (new_size == 0) return;
     auto size = patterns.size();
@@ -1300,8 +1423,10 @@ struct Pattern {
 
   int Size() const {
     int sum = 1;
-    const auto& kids = Children();
-    for (size_t i = 0; i < kids.size(); ++i) sum += kids[i].Size();
+    if (child_count) {
+      const Pattern* kids = ChildrenData();
+      for (uint16_t i = 0; i < child_count; ++i) sum += kids[i].Size();
+    }
     return sum;
   }
 
@@ -1309,12 +1434,14 @@ struct Pattern {
     if (level > 0) {
       printf("%*d: (%d %d) ", level * 2, level, bounds.lower, bounds.upper);
       hands.Show(shape);
-      printf(" %2d", order);
+      printf(" %2d", Order());
       STATS(printf(" hits %d cuts %d", hits, cuts));
       puts(level > 1 && bounds.Include(parent_bounds) ? " dup" : "");
     }
-    const auto& kids = Children();
-    for (size_t i = 0; i < kids.size(); ++i) kids[i].Show(shape, level + 1, bounds);
+    if (child_count) {
+      const Pattern* kids = ChildrenData();
+      for (uint16_t i = 0; i < child_count; ++i) kids[i].Show(shape, level + 1, bounds);
+    }
   }
 };
 #ifndef _DEBUG
@@ -3174,7 +3301,6 @@ bool cached_discard_suit_bottom = false;
 
 void ClearCaches() {
   common_bounds_cache.Reset();
-  ChildPool::Reset();
   VectorPool<Pattern>::Reset();
   cutoff_cache.Reset();
   cached_trump = -1;
