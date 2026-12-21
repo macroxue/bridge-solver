@@ -1663,8 +1663,10 @@ class Play {
 
   // The code of a play after the lead is specialized by POS, its position in the trick
   // (1 second .. 3 last); POS -1, the default of the helpers below, reads it from depth.
+  // Keep out-of-line so SearchFollow<3> isn't duplicated inside SearchFollow<2>,
+  // while leaving EvaluatePlayableCards<0> inlined in SearchWithSureTricks().
   template <int POS>
-  Result SearchFollow(int beta) {
+  __attribute__((noinline)) Result SearchFollow(int beta) {
     ns_tricks_won = PreviousPlay().ns_tricks_won;
     seat_to_play = PreviousPlay().NextSeat();
     return EvaluatePlayableCards<POS>(beta);
