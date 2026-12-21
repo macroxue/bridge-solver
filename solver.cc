@@ -2457,7 +2457,7 @@ class Play {
   Result FastTricksNoTrump(Cards my_hand, Cards pd_hand, Cards lho_hand, Cards rho_hand) const {
     Cards all_cards = my_hand.Union(pd_hand).Union(lho_hand).Union(rho_hand);
     Cards rank_winners, pd_rank_winners;
-    int my_tricks = 0, pd_tricks = 0;
+    int my_tricks = 0, pd_tricks = 0, my_solo_tricks = 0;
     bool my_entry = false, pd_entry = false;
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
       auto my_suit = my_hand.Suit(suit);
@@ -2468,14 +2468,16 @@ class Play {
       int my_winners, pd_winners;
       TopRun(all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
              my_winners, pd_winners, rank_winners, pd_rank_winners);
-      my_tricks +=
+      int my_suit_tricks =
           SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
+      my_tricks += my_suit_tricks;
+      if (!pd_suit) my_solo_tricks += my_suit_tricks;
       pd_tricks +=
           SuitFastTricks(pd_suit, pd_winners, pd_max_rank_winners, pd_entry, my_suit, my_winners);
     }
     int fast_tricks = my_tricks;
     if (pd_entry) {
-      fast_tricks = std::max(my_tricks, pd_tricks);
+      fast_tricks = std::max(my_tricks, pd_tricks + my_solo_tricks);
       rank_winners.Add(pd_rank_winners);
     }
     return {std::min(fast_tricks, my_hand.Size()), rank_winners};
@@ -2642,7 +2644,7 @@ class Play {
     Cards pd_rank_winners;
     auto [trump_tricks, rank_winners] =
         trump == NOTRUMP ? Result{0, {}} : TopTrumpTricks(my_hand.Suit(trump), pd_hand.Suit(trump));
-    int fast_tricks = 0, my_tricks = 0, pd_tricks = 0;
+    int fast_tricks = 0, my_tricks = 0, pd_tricks = 0, my_solo_tricks = 0;
     bool my_entry = false, pd_entry = false;
     const bool lho_has_trump = trump != NOTRUMP && lho_hand.Suit(trump);
     const bool rho_has_trump = trump != NOTRUMP && rho_hand.Suit(trump);
@@ -2670,13 +2672,15 @@ class Play {
       int my_winners, pd_winners;
       TopRun(trick->all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
              my_winners, pd_winners, rank_winners, pd_rank_winners);
-      my_tricks +=
+      int my_suit_tricks =
           SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
+      my_tricks += my_suit_tricks;
+      if (trump == NOTRUMP && !pd_suit) my_solo_tricks += my_suit_tricks;
       pd_tricks +=
           SuitFastTricks(pd_suit, pd_winners, pd_max_rank_winners, pd_entry, my_suit, my_winners);
     }
     if (pd_entry) {
-      fast_tricks = std::max(my_tricks, pd_tricks);
+      fast_tricks = std::max(my_tricks, pd_tricks + my_solo_tricks);
       rank_winners.Add(pd_rank_winners);
     } else
       fast_tricks = my_tricks;
