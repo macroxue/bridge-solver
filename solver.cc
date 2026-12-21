@@ -770,8 +770,17 @@ class Cache {
     STATS(++lookups);
     uint64_t index = hash >> (BitSize(hash) - bits);
 
+    // Most lookups resolve on the first slot; handle d = 0 outside the probe loop.
+    const Entry& first = entries[index];
+    if (first.hash == hash) {
+      STATS(++hits);
+      return &first;
+    }
+    if (first.hash == 0) return nullptr;
+    STATS(++lookup_probes);
+
     // Linear probing benefits from hardware prefetch.
-    for (int d = 0;; ++d) {
+    for (int d = 1;; ++d) {
       const Entry& entry = entries[(index + d) & (size - 1)];
       if (entry.hash == hash) {
         STATS(++hits);
@@ -789,15 +798,29 @@ class Cache {
     STATS(++updates);
     uint64_t index = hash >> (BitSize(hash) - bits);
 
-    for (int d = 0;; ++d) {
-      Entry& entry = entries[(index + d) & (size - 1)];
+    Entry& first = entries[index];
+    if (first.hash == hash) {
+      STATS(++overwrites);
+      return &first;
+    }
+    if (first.hash == 0) {
+      ++load_count;
+      MarkFilled(index);
+      first.Reset(hash);
+      return &first;
+    }
+    STATS(++update_probes);
+
+    for (int d = 1;; ++d) {
+      uint64_t slot = (index + d) & (size - 1);
+      Entry& entry = entries[slot];
       if (entry.hash == hash) {
         STATS(++overwrites);
         return &entry;
       }
       if (entry.hash == 0) {
         ++load_count;
-        MarkFilled((index + d) & (size - 1));
+        MarkFilled(slot);
         entry.Reset(hash);
         return &entry;
       }
@@ -2502,10 +2525,13 @@ class Play {
       uint64_t needed = trump == NOTRUMP ? 0 : beta - ns_tricks_won;
       return hands[seat_to_play].PackedValue() + (trick->shape.Parity(Partner()) << TOTAL_CARDS) +
              (needed << (TOTAL_CARDS + 4));
-    } else if (auto my_suit = hands[seat_to_play].Suit(LeadSuit())) {
+    } else if (hands[seat_to_play].Suit(LeadSuit())) {
       // 13/52 bits for all cards in suit + 6 bits for winner in the trick + 2 bits for lead seat.
+      // A single suit's bits pack identically to PackedValue() via one right shift.
       auto winner = PreviousPlay().WinningCard();
-      return trick->all_cards.Suit(LeadSuit()).PackedValue() + (uint64_t(winner) << TOTAL_CARDS) +
+      int lead_suit = LeadSuit();
+      return (trick->all_cards.Suit(lead_suit).Value() >> (lead_suit * (SUIT_SPAN - NUM_RANKS))) +
+             (uint64_t(winner) << TOTAL_CARDS) +
              (uint64_t((this - Pos<POS>())->seat_to_play) << (TOTAL_CARDS + 6));
     } else {
       // 52 bits for my hand + 6 bits for winner in the trick + 4 bits for NS tricks needed.
