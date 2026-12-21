@@ -961,54 +961,38 @@ class VectorPool {
   static inline std::vector<char*> slabs[16];
 };
 
-template <class T>
-class Vector {
+// The growing and inserting shared by Vector and Pattern::ChildList, lists of items in
+// VectorPool<T> that differ only in where they keep their items, size and capacity. Derived
+// provides Items(), size(), SetSize(), capacity() and Adopt(new_items, size_class), which
+// frees the old items.
+template <class Derived, class T>
+class PoolList {
  public:
-  ~Vector() { clear(); }
+  T* data() { return reinterpret_cast<T*>(self().Items()); }
+  const T* data() const { return reinterpret_cast<const T*>(self().Items()); }
+  T& operator[](size_t i) { return data()[i]; }
+  const T& operator[](size_t i) const { return data()[i]; }
+  T& back() { return data()[self().size() - 1]; }
 
-  void clear() {
-    for (size_t i = 0; i < count; ++i) (*this)[i].~T();
-    // Guard on capacity, not items: __builtin_ctz(0) is UB, and a null-items
-    // guard could get optimized away since items==nullptr iff capacity==0.
-    if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
-    count = capacity = 0;
-    items = nullptr;
-  }
-
-  // Drops the vector when the whole VectorPool is being Reset() in bulk.
-  void ResetFast() {
-    count = capacity = 0;
-    items = nullptr;
+  void Reserve(size_t new_size) {
+    int size_class = SizeClass(new_size);
+    char* new_items = VectorPool<T>::Allocate(size_class);
+    CopyItems(new_items, self().Items(), self().size());
+    self().Adopt(new_items, size_class);
   }
 
   void resize(size_t new_size) {
-    if (capacity < new_size) Reserve(new_size);
-    memset(items + count * sizeof(T), 0, (new_size - count) * sizeof(T));
-    count = new_size;
+    size_t size = self().size();
+    if (self().capacity() < new_size) Reserve(new_size);
+    memset(self().Items() + size * sizeof(T), 0, (new_size - size) * sizeof(T));
+    self().SetSize(new_size);
   }
 
   // Adds an item that the caller must overwrite: it isn't zero-filled.
   void push_back_uninitialized() {
-    if (capacity == count) Reserve(size_t(count) + 1);
-    ++count;
-  }
-
-  // Copies a single item byte-wise (32-byte AVX2 move for 32-byte Pattern).
-  static void CopyItem(char* dst, const char* src) {
-#ifdef __AVX2__
-    if constexpr (sizeof(T) == 32) {
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst),
-                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
-      return;
-    }
-#endif
-    memcpy(dst, src, sizeof(T));
-  }
-
-  // Moves the items in [pos, end) up by one; item `end` must not own anything.
-  void ShiftUp(size_t pos, size_t end) {
-    for (size_t i = end; i > pos; --i)
-      CopyItem(items + i * sizeof(T), items + (i - 1) * sizeof(T));
+    size_t size = self().size();
+    if (self().capacity() == size) Reserve(size + 1);
+    self().SetSize(size + 1);
   }
 
   // Inserts `item` at `pos`, keeping items [0, pos) and [pos, kept) (shifting the
@@ -1016,8 +1000,9 @@ class Vector {
   // item once instead of copying all items in Reserve() and shifting [pos, kept)
   // a second time.
   void InsertAt(size_t pos, size_t kept, T& item) {
-    if (kept == capacity) {
-      int size_class = kept < 2 ? 1 : 32 - __builtin_clz((unsigned)kept);
+    char* items = self().Items();
+    if (kept == self().capacity()) {
+      int size_class = SizeClass(kept + 1);
       char* new_items = VectorPool<T>::Allocate(size_class);
       if (kept <= 8) {
         for (size_t i = 0; i < pos; ++i)
@@ -1030,57 +1015,89 @@ class Vector {
           memcpy(new_items + (pos + 1) * sizeof(T), items + pos * sizeof(T),
                  (kept - pos) * sizeof(T));
       }
-      if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
-      items = new_items;
-      capacity = 1 << size_class;
+      self().Adopt(new_items, size_class);
     } else {
-      ShiftUp(pos, kept);
+      for (size_t i = kept; i > pos; --i)
+        CopyItem(items + i * sizeof(T), items + (i - 1) * sizeof(T));
     }
-    (*this)[pos].MoveFrom(item);
-    count = kept + 1;
+    data()[pos].MoveFrom(item);
+    self().SetSize(kept + 1);
+  }
+
+ private:
+  Derived& self() { return static_cast<Derived&>(*this); }
+  const Derived& self() const { return static_cast<const Derived&>(*this); }
+
+  // The size class holding `size` items, at least 2 (64 bytes = one cache line for 32-byte
+  // Pattern).
+  static int SizeClass(size_t size) {
+    return size <= 2 ? 1 : 32 - __builtin_clz((unsigned)size - 1);
+  }
+
+  // Copies a single item byte-wise (32-byte AVX2 move for 32-byte Pattern: GCC splits a
+  // 32-byte memcpy() into two 16-byte moves).
+  static void CopyItem(char* dst, const char* src) {
+#ifdef __AVX2__
+    if constexpr (sizeof(T) == 32) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst),
+                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+      return;
+    }
+#endif
+    memcpy(dst, src, sizeof(T));
+  }
+
+  // Most lists are short: fixed-size copies inline to a few moves, while a variable-size one
+  // is a libc call. No items are copied from no storage.
+  static void CopyItems(char* dst, const char* src, size_t n) {
+    if (n <= 8)
+      for (size_t i = 0; i < n; ++i) CopyItem(dst + i * sizeof(T), src + i * sizeof(T));
+    else
+      memcpy(dst, src, n * sizeof(T));
+  }
+};
+
+template <class T>
+class Vector : public PoolList<Vector<T>, T> {
+ public:
+  ~Vector() { clear(); }
+
+  void clear() {
+    for (size_t i = 0; i < count; ++i) (*this)[i].~T();
+    // Guard on capacity, not items: __builtin_ctz(0) is UB, and a null-items
+    // guard could get optimized away since items==nullptr iff capacity==0.
+    if (capacity_) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity_));
+    ResetFast();
+  }
+
+  // Drops the vector when the whole VectorPool is being Reset() in bulk.
+  void ResetFast() {
+    count = capacity_ = 0;
+    items = nullptr;
   }
 
   size_t size() const { return count; }
-
-  T* data() { return reinterpret_cast<T*>(items); }
-  const T* data() const { return reinterpret_cast<const T*>(items); }
-
-  T& operator[](size_t i) { return reinterpret_cast<T*>(items)[i]; }
-  const T& operator[](size_t i) const { return reinterpret_cast<T*>(items)[i]; }
-
-  T& back() { return (*this)[count - 1]; }
-  const T& back() const { return (*this)[count - 1]; }
-
-  void pop_back() {
-    back().~T();
-    --count;
-  }
-
-  void Reserve(size_t new_size) {
-    // Minimum capacity 2 (64 bytes = one cache line for 32-byte Pattern).
-    int size_class = new_size <= 2 ? 1 : 32 - __builtin_clz((unsigned)new_size - 1);
-    char* new_items = VectorPool<T>::Allocate(size_class);
-    // Most vectors are short: fixed-size copies inline to a few moves, while a
-    // variable-size one is a libc call.
-    if (count <= 8)
-      for (size_t i = 0; i < count; ++i)
-        CopyItem(new_items + i * sizeof(T), items + i * sizeof(T));
-    else
-      memcpy(new_items, items, count * sizeof(T));
-    if (capacity) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity));
-    items = new_items;
-    capacity = 1 << size_class;
-  }
+  size_t capacity() const { return capacity_; }
 
   void swap(Vector<T>& v) {
     std::swap(count, v.count);
-    std::swap(capacity, v.capacity);
+    std::swap(capacity_, v.capacity_);
     std::swap(items, v.items);
   }
 
  private:
+  friend class PoolList<Vector<T>, T>;
+
+  char* Items() const { return items; }
+  void SetSize(size_t size) { count = uint16_t(size); }
+  void Adopt(char* new_items, int size_class) {
+    if (capacity_) VectorPool<T>::Deallocate(items, __builtin_ctz(capacity_));
+    items = new_items;
+    capacity_ = uint16_t(1 << size_class);
+  }
+
   uint16_t count = 0;
-  uint16_t capacity = 0;
+  uint16_t capacity_ = 0;
   char* items = nullptr;
 };
 
@@ -1229,79 +1246,20 @@ struct Pattern {
     STATS(std::swap(cuts, p.cuts));
   }
 
-  // Lightweight view of a Pattern's inline child list, matching Vector<Pattern>'s interface.
-  struct ChildList {
+  // A Pattern's subpatterns as a list like Vector<Pattern>.
+  struct ChildList : PoolList<ChildList, Pattern> {
     Pattern* owner;
 
+    explicit ChildList(Pattern* owner) : owner(owner) {}
+
     size_t size() const { return owner->child_count; }
-    uint16_t capacity() const {
-      return owner->child_offset ? uint16_t(1u << owner->hands.CapClass()) : 0;
-    }
-    Pattern* data() { return owner->ChildrenData(); }
-    const Pattern* data() const { return owner->ChildrenData(); }
-    Pattern& operator[](size_t i) { return data()[i]; }
-    const Pattern& operator[](size_t i) const { return data()[i]; }
-    Pattern& back() { return data()[owner->child_count - 1]; }
-
-    void Reserve(size_t new_size) {
-      int size_class = new_size <= 2 ? 1 : 32 - __builtin_clz((unsigned)new_size - 1);
-      char* new_items = VectorPool<Pattern>::Allocate(size_class);
-      char* old_items = reinterpret_cast<char*>(data());
-      size_t count = owner->child_count;
-      if (count <= 8)
-        for (size_t i = 0; i < count; ++i)
-          Vector<Pattern>::CopyItem(new_items + i * sizeof(Pattern),
-                                    old_items + i * sizeof(Pattern));
-      else
-        memcpy(new_items, old_items, count * sizeof(Pattern));
-      if (owner->child_offset)
-        VectorPool<Pattern>::Deallocate(old_items, owner->hands.CapClass());
+    size_t capacity() const { return owner->child_offset ? size_t{1} << owner->hands.CapClass() : 0; }
+    char* Items() const { return VectorPool<Pattern>::FromOffset(owner->child_offset); }
+    void SetSize(size_t size) { owner->child_count = uint16_t(size); }
+    void Adopt(char* new_items, int size_class) {
+      if (owner->child_offset) VectorPool<Pattern>::Deallocate(Items(), owner->hands.CapClass());
       owner->child_offset = VectorPool<Pattern>::ToOffset(new_items);
-      owner->hands.SetCapClass(size_class);
-    }
-
-    void push_back_uninitialized() {
-      if (owner->child_count == capacity()) Reserve(size_t(owner->child_count) + 1);
-      ++owner->child_count;
-    }
-
-    void resize(size_t new_size) {
-      if (capacity() < new_size) Reserve(new_size);
-      memset(reinterpret_cast<char*>(data()) + owner->child_count * sizeof(Pattern), 0,
-             (new_size - owner->child_count) * sizeof(Pattern));
-      owner->child_count = new_size;
-    }
-
-    void InsertAt(size_t pos, size_t kept, Pattern& item) {
-      if (kept == capacity()) {
-        int size_class = kept < 2 ? 1 : 32 - __builtin_clz((unsigned)kept);
-        char* new_items = VectorPool<Pattern>::Allocate(size_class);
-        char* old_items = reinterpret_cast<char*>(data());
-        if (kept <= 8) {
-          for (size_t i = 0; i < pos; ++i)
-            Vector<Pattern>::CopyItem(new_items + i * sizeof(Pattern),
-                                      old_items + i * sizeof(Pattern));
-          for (size_t i = pos; i < kept; ++i)
-            Vector<Pattern>::CopyItem(new_items + (i + 1) * sizeof(Pattern),
-                                      old_items + i * sizeof(Pattern));
-        } else {
-          if (pos) memcpy(new_items, old_items, pos * sizeof(Pattern));
-          if (kept > pos)
-            memcpy(new_items + (pos + 1) * sizeof(Pattern), old_items + pos * sizeof(Pattern),
-                   (kept - pos) * sizeof(Pattern));
-        }
-        if (owner->child_offset)
-          VectorPool<Pattern>::Deallocate(old_items, owner->hands.CapClass());
-        owner->child_offset = VectorPool<Pattern>::ToOffset(new_items);
-        owner->hands.SetCapClass(size_class);
-      } else {
-        char* items = reinterpret_cast<char*>(data());
-        for (size_t i = kept; i > pos; --i)
-          Vector<Pattern>::CopyItem(items + i * sizeof(Pattern),
-                                    items + (i - 1) * sizeof(Pattern));
-      }
-      data()[pos].MoveFrom(item);
-      owner->child_count = kept + 1;
+      owner->hands.SetCapClass(uint8_t(size_class));
     }
   };
 
