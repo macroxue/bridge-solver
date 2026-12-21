@@ -2,8 +2,6 @@
 #include <ctype.h>
 #if defined(__BMI2__) || defined(__SSE4_1__)
 #include <immintrin.h>
-#elif defined(__ARM_NEON)
-#include <arm_neon.h>
 #endif
 #include <inttypes.h>
 #include <stddef.h>
@@ -357,29 +355,8 @@ class Hands {
   Cards& operator[](unsigned seat) { return hands[seat]; }
 
   bool Equals(const Hands& other) const {
-#ifdef __AVX2__
-    __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hands));
-    __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(other.hands));
-    __m256i diff = _mm256_xor_si256(a, b);
-    return _mm256_testz_si256(diff, diff);
-#elif defined(__SSE4_1__)
-    __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&hands[WEST]));
-    __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&other.hands[WEST]));
-    __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&hands[EAST]));
-    __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&other.hands[EAST]));
-    __m128i diff = _mm_or_si128(_mm_xor_si128(a0, b0), _mm_xor_si128(a1, b1));
-    return _mm_testz_si128(diff, diff);
-#elif defined(__ARM_NEON)
-    uint64x2_t a0 = vld1q_u64(reinterpret_cast<const uint64_t*>(&hands[WEST]));
-    uint64x2_t b0 = vld1q_u64(reinterpret_cast<const uint64_t*>(&other.hands[WEST]));
-    uint64x2_t a1 = vld1q_u64(reinterpret_cast<const uint64_t*>(&hands[EAST]));
-    uint64x2_t b1 = vld1q_u64(reinterpret_cast<const uint64_t*>(&other.hands[EAST]));
-    uint64x2_t diff = vorrq_u64(veorq_u64(a0, b0), veorq_u64(a1, b1));
-    return (vgetq_lane_u64(diff, 0) | vgetq_lane_u64(diff, 1)) == 0;
-#else
     return (hands[WEST] == other.hands[WEST]) & (hands[NORTH] == other.hands[NORTH]) &
            (hands[EAST] == other.hands[EAST]) & (hands[SOUTH] == other.hands[SOUTH]);
-#endif
   }
 
   int num_tricks() const { return hands[WEST].Size(); }
@@ -549,8 +526,10 @@ class RelativeHands {
   // Whether every card here is in the same seat's hand in a position, which has every card
   // and comes as its two bit planes.
 #ifdef __SSE4_1__
+  using Position = __m128i;
+
   // The position's two bit planes (low, high) as one vector: a single load.
-  __m128i Planes() const {
+  Position Planes() const {
     static_assert(offsetof(RelativeHands, low) == 0 && offsetof(RelativeHands, high) == 8);
     return _mm_loadu_si128(reinterpret_cast<const __m128i*>(this));
   }
@@ -558,7 +537,7 @@ class RelativeHands {
   // Whether every card here is in the same seat's hand in a position given by Planes().
   // ptest ands its operands and ors every bit of the result into ZF, so the horizontal or
   // of the two planes comes free.
-  bool Matches(__m128i position) const {
+  bool Matches(Position position) const {
     return _mm_testz_si128(_mm_xor_si128(Planes(), position), _mm_set1_epi64x(int64_t(cards)));
   }
 #else
@@ -1326,11 +1305,7 @@ struct Pattern {
     }
   };
 
-#ifdef __SSE4_1__
-  using Position = __m128i;
-#else
   using Position = RelativeHands::Position;
-#endif
 
   // Lookup() below with the scan of `patterns` itself inlined into the caller.
   __attribute__((always_inline)) static const Pattern* Lookup(const Vector<Pattern>& patterns,
