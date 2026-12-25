@@ -1554,29 +1554,25 @@ struct Trick {
   // of the run. (Skips by a side that needed only one card to work, and skips of cards below
   // every rank winner, need nothing: any low card does.)
   Cards ComputePatternCards(const Hands& hands, Cards rank_winners, Cards runs) const {
-    Cards pattern_cards;
+    if (!rank_winners) return Cards();
+    uint64_t pattern_bits = 0;
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
-      if (!rank_winners.Suit(suit)) continue;
-      auto all_suit_cards = all_cards.Suit(suit);
+      Cards suit_winners = rank_winners.Suit(suit);
+      if (!suit_winners) continue;
+      uint64_t all_s = all_cards.Suit(suit).Value();
       // A run ends just above a card in play, so this stops at one.
-      int bottom_card = rank_winners.Suit(suit).Bottom();
-      bottom_card += __builtin_ctzll(~(runs.Value() >> bottom_card));
-      // The number of cards kept, counting down from the top of the suit.
-      int kept = all_suit_cards.Slice(0, bottom_card).Size() + 1;
+      int bottom = suit_winners.Bottom();
+      bottom += __builtin_ctzll(~(runs.Value() >> bottom));
       // The seat holding the bottom card, without a loop over seats (W=0, N=1, E=2, S=3).
-      int seat = hands[NORTH].Include(bottom_card) + 2 * hands[EAST].Include(bottom_card) +
-                 3 * hands[SOUTH].Include(bottom_card);
-      // The seat's cards of the suit as relative cards, the top card of the suit at bit 0.
-      uint64_t suit_cards = PackBits(hands[seat].Value(), all_suit_cards.Value());
-      // If this seat holds every card from the bottom rank winner to the suit bottom, the
-      // cards above them already determine the suit: stop above them. (This also keeps the
-      // suit bottom, which can't win by rank, out of the pattern.)
-      int lowest = kept + __builtin_ctzll(~(suit_cards >> kept));
-      if (lowest == all_suit_cards.Size())
-        kept = lowest - __builtin_clzll(~(suit_cards << (64 - lowest)));
-      pattern_cards.Add(Cards(UnpackBits((1ULL << kept) - 1, all_suit_cards.Value())));
+      int seat = hands[NORTH].Include(bottom) + 2 * hands[EAST].Include(bottom) +
+                 3 * hands[SOUTH].Include(bottom);
+      // If this seat holds every card from the bottom rank winner to the suit bottom, stop at
+      // the lowest card of the suit held by another seat (or keep none if this seat holds all).
+      uint64_t other_s = all_s & ~hands[seat].Value();
+      int limit = other_s ? std::min(bottom + 1, 64 - __builtin_clzll(other_s)) : 0;
+      pattern_bits |= all_s & ((1ULL << limit) - 1);
     }
-    return pattern_cards;
+    return Cards(pattern_bits);
   }
 
  private:
