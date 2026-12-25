@@ -1483,29 +1483,186 @@ struct alignas(64) ShapeEntry {
 };
 
 static_assert(sizeof(ShapeEntry) == 64 && alignof(ShapeEntry) == 64, "one cache line");
-
-struct CutoffEntry {
-  // Using 32-bit instead of 64-bit hash is safe because cut-off cards are
-  // move-ordering hints and collisions impact performance, not correctness.
-  uint32_t hash;
-  // Cut-off card depending on the seat to play.
-  char card[NUM_SEATS];
-
-  int Size() const { return 1; }
-
-  void Show() const {}
-
-  void Reset(uint64_t hash_in) {
-    hash = hash_in;
-    memset(card, CARD_END, sizeof(card));
-  }
-
-  void MoveTo(CutoffEntry& to) { memcpy(&to, this, sizeof(*this)); }
-};
 #pragma pack(pop)
 
+// 2-way set-associative cache for move-ordering cut-off cards.
+// Each 8-byte Bucket holds two 32-bit Slots (way[0] = MRU, way[1] = LRU):
+//   bits 10..31 : 22-bit hash tag (h[47..26]), also supplies the next index bit on Grow()
+//   bits  6..9  : 4-bit generation (1..15; 0 = empty) for O(1) Reset()
+//   bits  0..5  : card index (0..51)
+// XORing `pos << (64 - INIT_BITS)` places all 4 positions for the same hash in
+// adjacent 8-byte buckets (one 32-byte half cache line at INIT_BITS) while
+// spreading every position uniformly across all buckets. Lookup is branchless
+// and Reset() shrinks back to the initial 512 KiB L2-sized table.
+class CutoffCache {
+ public:
+  static constexpr int INIT_BITS = 16;
+  static constexpr int MAX_BITS = 21;
+  static constexpr int TAG_SHIFT = 32 - INIT_BITS;
+  static constexpr int POS_SHIFT = 64 - INIT_BITS;
+  static constexpr size_t INIT_GROW = size_t(3) << (INIT_BITS - 3);  // 24,576
+  static constexpr uint32_t TAG_MASK = 0xfffffc00u;
+  static constexpr uint32_t GEN_MASK = 0x000003c0u;
+  static constexpr uint32_t GEN_STEP = 0x00000040u;
+  static_assert(CARD_END < 64, "card index fits in 6 bits");
+  static_assert(NUM_SEATS == 4, "pos fits in 2 bits");
+  static_assert(MAX_BITS - INIT_BITS <= 10, "tag retains >= 12 bits at MAX_BITS");
+
+  using HashT = uint64_t;
+
+  struct Slot {
+    uint32_t bits;
+
+    uint32_t Gen() const { return bits & GEN_MASK; }
+    uint32_t TagBit(int bit_pos) const { return (bits >> bit_pos) & 1u; }
+    bool Matches(uint32_t tag_gen) const { return (bits ^ tag_gen) < 64; }
+    static Slot Make(uint32_t tag_gen, int card) { return {tag_gen | uint32_t(card)}; }
+  };
+
+  struct alignas(8) Bucket {
+    Slot way[2];  // way[0] = MRU, way[1] = LRU
+
+    // Load both ways in one 64-bit read so Lookup stays completely branchless.
+    int Lookup(uint32_t tag_gen) const {
+      uint64_t raw;
+      memcpy(&raw, this, sizeof(raw));
+      uint32_t d0 = uint32_t(raw) ^ tag_gen;
+      uint32_t d1 = uint32_t(raw >> 32) ^ tag_gen;
+      uint32_t d = d0 < 64 ? d0 : d1;
+      return d < 64 ? int(d) : CARD_END;
+    }
+
+    void Push(Slot s) {
+      way[1] = way[0];
+      way[0] = s;
+    }
+  };
+  static_assert(sizeof(Bucket) == 8, "one 64-bit bucket holds two 32-bit slots");
+
+  CutoffCache()
+      : init_buckets(AllocateBuckets(INIT_BITS)),
+        buckets(init_buckets),
+        bits(INIT_BITS),
+        shift(64 - INIT_BITS),
+        gen(GEN_STEP),
+        load(0),
+        grow_at(INIT_GROW) {}
+  CutoffCache(const CutoffCache&) = delete;
+  CutoffCache& operator=(const CutoffCache&) = delete;
+  ~CutoffCache() {
+    if (buckets != init_buckets) TableArena::Free(buckets);
+    TableArena::Free(init_buckets);
+  }
+
+  void Reset() {
+    if (buckets != init_buckets) {
+      TableArena::Free(buckets);
+      buckets = init_buckets;
+      bits = INIT_BITS;
+      shift = 64 - INIT_BITS;
+    }
+    load = 0;
+    grow_at = INIT_GROW;
+    gen = (gen + GEN_STEP) & GEN_MASK;
+    if (gen == 0) {
+      memset(init_buckets, 0, (size_t(1) << INIT_BITS) * sizeof(Bucket));
+      gen = GEN_STEP;
+    }
+    STATS(lookups = hits = updates = overwrites = 0);
+  }
+
+  bool Overgrown() const { return bits > INIT_BITS + 1; }
+
+  void ShowStatistics() const {
+    printf("--- Cut-off Cache Statistics ---\n");
+    printf("lookups: %8d   hits: %8d (%5.2f%%)\n", lookups, hits, hits * 100.0 / lookups);
+    printf("updates: %8d   overwrites: %8d (%5.2f%%)\n", updates, overwrites,
+           overwrites * 100.0 / updates);
+    const size_t slots = size_t(2) << bits;
+    printf("slots:   %8zu   loaded: %8zu (%5.2f%%)\n", slots, load, load * 100.0 / slots);
+  }
+
+  HashT Hash(uint64_t value) const { return value * 0x9b8b4567327b23c7ULL; }
+
+  int Lookup(HashT h, int pos) const {
+    STATS(++lookups);
+    h ^= uint64_t(pos) << POS_SHIFT;
+    uint32_t g = uint32_t(h >> shift);
+    uint32_t tag_gen = (uint32_t(h >> TAG_SHIFT) & TAG_MASK) | gen;
+    int card = buckets[g].Lookup(tag_gen);
+    STATS(hits += (card != CARD_END));
+    return card;
+  }
+
+  void Save(HashT h, int pos, int card) {
+    CHECK(card >= 0 && card < CARD_END);
+    STATS(++updates);
+    h ^= uint64_t(pos) << POS_SHIFT;
+    uint32_t g = uint32_t(h >> shift);
+    uint32_t tag_gen = (uint32_t(h >> TAG_SHIFT) & TAG_MASK) | gen;
+    Bucket& b = buckets[g];
+    Slot nv = Slot::Make(tag_gen, card);
+    if (b.way[0].Matches(tag_gen)) {
+      STATS(++overwrites);
+      b.way[0] = nv;
+      return;
+    }
+    bool hit1 = b.way[1].Matches(tag_gen);
+    STATS(overwrites += hit1);
+    b.Push(nv);
+    if (!hit1 && ++load >= grow_at) Grow();
+  }
+
+ private:
+  static Bucket* AllocateBuckets(int n_bits) {
+    size_t bytes = (size_t(1) << n_bits) * sizeof(Bucket);
+    auto* p = static_cast<Bucket*>(TableArena::Allocate(bytes));
+    memset(p, 0, bytes);
+    return p;
+  }
+
+  __attribute__((noinline)) void Grow() {
+    if (bits >= MAX_BITS) {
+      grow_at = ~size_t(0);
+      return;
+    }
+    int old_bits = bits;
+    size_t old_n = size_t(1) << old_bits;
+    Bucket* old_buckets = buckets;
+    ++bits;
+    shift = 64 - bits;
+    buckets = AllocateBuckets(bits);
+    int bit_pos = 31 - (old_bits - INIT_BITS);
+    size_t live = 0;
+    for (size_t g = 0; g < old_n; ++g) {
+      const Bucket& b = old_buckets[g];
+      if ((b.way[0].bits | b.way[1].bits) == 0) continue;
+      // Reinsert way[1] (older) before way[0] (newer) to preserve MRU order.
+      for (int w = 1; w >= 0; --w) {
+        Slot s = b.way[w];
+        if (s.Gen() != gen) continue;
+        size_t ng = (g << 1) | s.TagBit(bit_pos);
+        buckets[ng].Push(s);
+        ++live;
+      }
+    }
+    if (old_buckets != init_buckets) TableArena::Free(old_buckets);
+    load = live;
+    grow_at = size_t(1) << (bits - 2);
+  }
+
+  Bucket* init_buckets;
+  Bucket* buckets;
+  int bits;
+  int shift;
+  uint32_t gen;
+  size_t load;
+  size_t grow_at;
+  mutable int lookups = 0, hits = 0, updates = 0, overwrites = 0;
+};
+
 Cache<ShapeEntry> common_bounds_cache("Common Bounds Cache", 13);
-Cache<CutoffEntry> cutoff_cache("Cut-off Cache", 16);
+CutoffCache cutoff_cache;
 
 struct Trick {
   Shape shape;
@@ -2485,15 +2642,13 @@ class Play {
   }
 
   template <int POS = -1>
-  int LookupCutoffCard(decltype(cutoff_cache)::HashT hash) const {
-    const auto* entry = cutoff_cache.Lookup(hash);
-    return entry ? entry->card[Pos<POS>()] : CARD_END;
+  int LookupCutoffCard(CutoffCache::HashT hash) const {
+    return cutoff_cache.Lookup(hash, Pos<POS>());
   }
 
   template <int POS = -1>
-  void SaveCutoffCard(decltype(cutoff_cache)::HashT hash, int cutoff_card) const {
-    auto* entry = cutoff_cache.Update(hash);
-    entry->card[Pos<POS>()] = cutoff_card;
+  void SaveCutoffCard(CutoffCache::HashT hash, int cutoff_card) const {
+    cutoff_cache.Save(hash, Pos<POS>(), cutoff_card);
   }
 
   Result TopTrumpTricks(Cards my_trumps, Cards pd_trumps) const {
