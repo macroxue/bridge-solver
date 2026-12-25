@@ -2790,7 +2790,7 @@ class Play {
   // The fast tricks of a notrump position given by four hands, me on lead.
   Result FastTricksNoTrump(Cards my_hand, Cards pd_hand, Cards lho_hand, Cards rho_hand) const {
     Cards all_cards = my_hand.Union(pd_hand).Union(lho_hand).Union(rho_hand);
-    Cards rank_winners, pd_rank_winners;
+    Cards my_rw, pd_rw;
     int my_tricks = 0, pd_tricks = 0, my_solo_tricks = 0;
     bool my_entry = false, pd_entry = false;
     for (int suit = 0; suit < NUM_SUITS; ++suit) {
@@ -2800,21 +2800,25 @@ class Play {
       int my_max_rank_winners = std::max(pd_suit.Size(), opp_max);
       int pd_max_rank_winners = std::max(my_suit.Size(), opp_max);
       int my_winners, pd_winners;
+      Cards suit_my_rw, suit_pd_rw;
       TopRun(all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
-             my_winners, pd_winners, rank_winners, pd_rank_winners);
-      int my_suit_tricks =
-          SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
+             my_winners, pd_winners, suit_my_rw, suit_pd_rw);
+      Cards my_used, pd_used;
+      int my_suit_tricks = SuitFastTricks(my_suit, my_winners, suit_my_rw, my_max_rank_winners,
+                                          my_entry, pd_suit, pd_winners, suit_pd_rw, my_used);
       my_tricks += my_suit_tricks;
-      if (!pd_suit) my_solo_tricks += my_suit_tricks;
-      pd_tricks +=
-          SuitFastTricks(pd_suit, pd_winners, pd_max_rank_winners, pd_entry, my_suit, my_winners);
+      my_rw.Add(my_used);
+      if (!pd_suit) {
+        my_solo_tricks += my_suit_tricks;
+        pd_rw.Add(my_used);
+      }
+      pd_tricks += SuitFastTricks(pd_suit, pd_winners, suit_pd_rw, pd_max_rank_winners, pd_entry,
+                                  my_suit, my_winners, suit_my_rw, pd_used);
+      pd_rw.Add(pd_used);
     }
-    int fast_tricks = my_tricks;
-    if (pd_entry) {
-      fast_tricks = std::max(my_tricks, pd_tricks + my_solo_tricks);
-      rank_winners.Add(pd_rank_winners);
-    }
-    return {std::min(fast_tricks, my_hand.Size()), rank_winners};
+    if (pd_entry && pd_tricks + my_solo_tricks > my_tricks)
+      return {std::min(pd_tricks + my_solo_tricks, my_hand.Size()), pd_rw};
+    return {std::min(my_tricks, my_hand.Size()), my_rw};
   }
 
   // Draws the opponents' trumps in `rounds` rounds with the top trumps `run`,
@@ -2975,9 +2979,9 @@ class Play {
                     Cards* side_rank_winners = nullptr) const {
     Cards my_hand = hands[seat_to_play], pd_hand = hands[Partner()];
     Cards lho_hand = hands[LeftHandOpp()], rho_hand = hands[RightHandOpp()];
-    Cards pd_rank_winners;
-    auto [trump_tricks, rank_winners] =
+    auto [trump_tricks, trump_rw] =
         trump == NOTRUMP ? Result{0, {}} : TopTrumpTricks(my_hand.Suit(trump), pd_hand.Suit(trump));
+    Cards my_rw, pd_rw;
     int fast_tricks = 0, my_tricks = 0, pd_tricks = 0, my_solo_tricks = 0;
     bool my_entry = false, pd_entry = false;
     const bool lho_has_trump = trump != NOTRUMP && lho_hand.Suit(trump);
@@ -3004,24 +3008,33 @@ class Play {
       }
 
       int my_winners, pd_winners;
+      Cards suit_my_rw, suit_pd_rw;
       TopRun(trick->all_cards.Suit(suit), my_suit, pd_suit, my_max_rank_winners, pd_max_rank_winners,
-             my_winners, pd_winners, rank_winners, pd_rank_winners);
-      int my_suit_tricks =
-          SuitFastTricks(my_suit, my_winners, my_max_rank_winners, my_entry, pd_suit, pd_winners);
+             my_winners, pd_winners, suit_my_rw, suit_pd_rw);
+      Cards my_used, pd_used;
+      int my_suit_tricks = SuitFastTricks(my_suit, my_winners, suit_my_rw, my_max_rank_winners,
+                                          my_entry, pd_suit, pd_winners, suit_pd_rw, my_used);
       my_tricks += my_suit_tricks;
-      if (trump == NOTRUMP && !pd_suit) my_solo_tricks += my_suit_tricks;
-      pd_tricks +=
-          SuitFastTricks(pd_suit, pd_winners, pd_max_rank_winners, pd_entry, my_suit, my_winners);
+      my_rw.Add(my_used);
+      if (trump == NOTRUMP && !pd_suit) {
+        my_solo_tricks += my_suit_tricks;
+        pd_rw.Add(my_used);
+      }
+      pd_tricks += SuitFastTricks(pd_suit, pd_winners, suit_pd_rw, pd_max_rank_winners, pd_entry,
+                                  my_suit, my_winners, suit_my_rw, pd_used);
+      pd_rw.Add(pd_used);
     }
-    if (pd_entry) {
-      fast_tricks = std::max(my_tricks, pd_tricks + my_solo_tricks);
-      rank_winners.Add(pd_rank_winners);
-    } else
+    Cards side_rw;
+    if (pd_entry && pd_tricks + my_solo_tricks > my_tricks) {
+      fast_tricks = pd_tricks + my_solo_tricks;
+      side_rw = pd_rw;
+    } else {
       fast_tricks = my_tricks;
+      side_rw = my_rw;
+    }
     if (side_tricks) {
       *side_tricks = fast_tricks;
-      *side_rank_winners =
-          trump == NOTRUMP ? rank_winners : rank_winners.Different(Cards(MaskOf(trump)));
+      *side_rank_winners = side_rw;
     }
 
     if (trump != NOTRUMP) {
@@ -3037,30 +3050,44 @@ class Play {
           pd_trumps.Size() == max_trumps && pd_hand.Size() - pd_trumps.Size() >= fast_tricks;
       if (length_tricks > 0 && length_tricks >= trump_tricks && (my_keeps || pd_keeps)) {
         trump_tricks = length_tricks;
-        rank_winners = rank_winners.Different(trick->all_cards.Suit(trump));
+        trump_rw = {};
       }
     }
-    return {std::min(trump_tricks + fast_tricks, my_hand.Size()), rank_winners};
+    return {std::min(trump_tricks + fast_tricks, my_hand.Size()), side_rw.Union(trump_rw)};
   }
 
-  int SuitFastTricks(Cards my_suit, int my_winners, int max_rank_winners, bool& my_entry,
-                     Cards pd_suit, int pd_winners) const {
+  int SuitFastTricks(Cards my_suit, int my_winners, Cards my_rw, int max_rank_winners,
+                     bool& my_entry, Cards pd_suit, int pd_winners, Cards pd_rw,
+                     Cards& used_rw) const {
     // Entry from partner if my top winner can cover partner's bottom card.
     if (pd_suit && my_winners > 0 && HigherRank(my_suit.Top(), pd_suit.Bottom())) my_entry = true;
     if (pd_winners == 0) {
+      if (my_winners == 0) return 0;
+      used_rw = my_rw;
       // My winners outlast everyone else's cards, so my small cards win too.
       if (my_winners >= max_rank_winners) return my_suit.Size();
       // Partner has no winners.
       return my_winners;
     }
     // Cash all my winners, then partner's.
-    if (my_winners == 0) return my_suit ? pd_winners : 0;
+    if (my_winners == 0) {
+      if (!my_suit) return 0;
+      used_rw = pd_rw;
+      return pd_winners;
+    }
     // Suit blocked by partner.
-    if (LowerRank(my_suit.Top(), pd_suit.Bottom())) return pd_winners;
+    if (LowerRank(my_suit.Top(), pd_suit.Bottom())) {
+      used_rw = pd_rw;
+      return pd_winners;
+    }
     // Suit blocked by me.
-    if (HigherRank(my_suit.Bottom(), pd_suit.Top())) return my_winners;
+    if (HigherRank(my_suit.Bottom(), pd_suit.Top())) {
+      used_rw = my_rw;
+      return my_winners;
+    }
     // If partner has no small cards, treat one winner as a small card.
     if (pd_winners == pd_suit.Size()) --pd_winners;
+    used_rw = my_rw.Union(pd_rw);
     return std::min(my_suit.Size(), my_winners + pd_winners);
   }
 
