@@ -695,181 +695,6 @@ class TableArena {
 #endif
 };
 
-template <class Entry>
-class Cache {
- public:
-  // The hash is stored in Entry and can vary in size.
-  using HashT = decltype(Entry::hash);
-
-  Cache(const char* name, int bits)
-      : cache_name(name), initial_bits(bits), bits(bits), size(1 << bits),
-        entries(NewEntries(size)), filled(new uint64_t[FilledWords()]()) {
-    for (int i = 0; i < size; ++i) entries[i].hash = 0;
-    Reset();
-  }
-  Cache(const Cache&) = delete;
-  Cache& operator=(const Cache&) = delete;
-  ~Cache() { DeleteEntries(entries, size); }
-
-  // Clear only the filled slots, in address order.
-  void Reset() {
-    for (int w = 0; w < FilledWords(); ++w) {
-      for (uint64_t mask = filled[w]; mask; mask &= mask - 1)
-        entries[w * 64 + __builtin_ctzll(mask)].Reset(0);
-      filled[w] = 0;
-    }
-    load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
-  }
-
-  // Holding more than a few times what it started with, as it can when
-  // shared across deals; it doubles at 3/4 full and never shrinks.
-  bool Overgrown() const { return load_count > (3 << initial_bits); }
-
-  void ShowStatistics() const {
-    printf("--- %s Statistics ---\n", cache_name);
-    printf("lookups: %8d   probes: %8d (%.2f/lookup)         hits: %8d (%5.2f%%)\n", lookups,
-           lookup_probes, lookup_probes * 1.0 / lookups, hits, hits * 100.0 / lookups);
-    printf("updates: %8d   probes: %8d (%.2f/update)   overwrites: %8d (%5.2f%%)\n", updates,
-           update_probes, update_probes * 1.0 / updates, overwrites, overwrites * 100.0 / updates);
-    printf("entries: %8d   loaded: %8d (%5.2f%%)\n", size, load_count, load_count * 100.0 / size);
-
-    int recursive_load = 0;
-    for (int i = 0; i < size; ++i)
-      if (entries[i].hash != 0) {
-        recursive_load += entries[i].Size();
-        STATS(if (options.stats_level > 1) entries[i].Show());
-      }
-    if (recursive_load > load_count) printf("recursive load: %8d\n", recursive_load);
-  }
-
-  // Callers compute the hash once and pass it to both Lookup() and, on a miss,
-  // Update() so a single key is never hashed twice.
-  HashT Hash(uint64_t value) const {
-    // When HashT is narrower than 64 bits, keep the high-entropy top bits.
-    return HashT((value * 0x9b8b4567327b23c7ULL) >> (64 - BitSize(HashT(0))));
-  }
-
-  int Capacity() const { return size; }
-
-  const Entry* Lookup(HashT hash) const {
-    STATS(++lookups);
-    uint64_t index = hash >> (BitSize(hash) - bits);
-
-    // Most lookups resolve on the first slot; handle d = 0 outside the probe loop.
-    const Entry& first = entries[index];
-    if (first.hash == hash) {
-      STATS(++hits);
-      return &first;
-    }
-    if (first.hash == 0) return nullptr;
-    STATS(++lookup_probes);
-
-    // Linear probing benefits from hardware prefetch.
-    for (int d = 1;; ++d) {
-      const Entry& entry = entries[(index + d) & (size - 1)];
-      if (entry.hash == hash) {
-        STATS(++hits);
-        return &entry;
-      }
-      if (entry.hash == 0) break;
-      STATS(++lookup_probes);
-    }
-    return nullptr;
-  }
-
-  Entry* Update(HashT hash) {
-    if (load_count >= size * 3 / 4) Resize();
-
-    STATS(++updates);
-    uint64_t index = hash >> (BitSize(hash) - bits);
-
-    Entry& first = entries[index];
-    if (first.hash == hash) {
-      STATS(++overwrites);
-      return &first;
-    }
-    if (first.hash == 0) {
-      ++load_count;
-      MarkFilled(index);
-      first.Reset(hash);
-      return &first;
-    }
-    STATS(++update_probes);
-
-    for (int d = 1;; ++d) {
-      uint64_t slot = (index + d) & (size - 1);
-      Entry& entry = entries[slot];
-      if (entry.hash == hash) {
-        STATS(++overwrites);
-        return &entry;
-      }
-      if (entry.hash == 0) {
-        ++load_count;
-        MarkFilled(slot);
-        entry.Reset(hash);
-        return &entry;
-      }
-      STATS(++update_probes);
-    }
-  }
-
- private:
-  int FilledWords() const { return (size + 63) / 64; }
-  void MarkFilled(uint64_t slot) { filled[slot / 64] |= uint64_t(1) << (slot % 64); }
-
-  static Entry* NewEntries(int n) {
-    auto* e = static_cast<Entry*>(TableArena::Allocate(sizeof(Entry) * n));
-    for (int i = 0; i < n; ++i) new (&e[i]) Entry;
-    return e;
-  }
-
-  static void DeleteEntries(Entry* e, int n) {
-    for (int i = 0; i < n; ++i) e[i].~Entry();
-    TableArena::Free(e);
-  }
-
-  void Resize() {
-    Entry* old_entries = entries;
-    int old_size = size;
-
-    // Double cache size.
-    size = 1 << ++bits;
-    entries = NewEntries(size);
-    for (int i = 0; i < size; ++i) entries[i].hash = 0;
-    filled.reset(new uint64_t[FilledWords()]());
-
-    // Move entries in the old cache to the new cache.
-    load_count = 0;
-    for (int i = 0; i < old_size; ++i) {
-      auto hash = old_entries[i].hash;
-      if (hash == 0) continue;
-      uint64_t index = hash >> (BitSize(hash) - bits);
-      for (int d = 0;; ++d) {
-        Entry& entry = entries[(index + d) & (size - 1)];
-        if (entry.hash == 0) {
-          old_entries[i].MoveTo(entry);
-          ++load_count;
-          MarkFilled((index + d) & (size - 1));
-          break;
-        }
-      }
-    }
-    DeleteEntries(old_entries, old_size);
-  }
-
-  const char* cache_name;
-  const int initial_bits;
-  int bits;
-  int size;
-  Entry* entries;
-  // One bit per slot filled since the last Reset().
-  std::unique_ptr<uint64_t[]> filled;
-
-  mutable int load_count;
-  mutable int lookups, lookup_probes, hits;
-  mutable int updates, update_probes, overwrites;
-};
-
 #pragma pack(push, 4)
 struct Bounds {
   char lower;
@@ -1485,6 +1310,178 @@ struct alignas(64) ShapeEntry {
 static_assert(sizeof(ShapeEntry) == 64 && alignof(ShapeEntry) == 64, "one cache line");
 #pragma pack(pop)
 
+static constexpr uint64_t HASH_MULTIPLIER = 0x9b8b4567327b23c7ULL;
+
+// Open-addressed cache for trick-start shape bounds (ShapeEntry).
+class BoundsCache {
+ public:
+  static constexpr int INIT_BITS = 13;
+
+  BoundsCache()
+      : bits(INIT_BITS),
+        size(1 << INIT_BITS),
+        entries(NewEntries(size)),
+        filled(new uint64_t[FilledWords()]()) {
+    Reset();
+  }
+  BoundsCache(const BoundsCache&) = delete;
+  BoundsCache& operator=(const BoundsCache&) = delete;
+  ~BoundsCache() { DeleteEntries(entries, size); }
+
+  // Clear only the filled slots, in address order.
+  void Reset() {
+    for (int w = 0; w < FilledWords(); ++w) {
+      for (uint64_t mask = filled[w]; mask; mask &= mask - 1)
+        entries[w * 64 + __builtin_ctzll(mask)].Reset(0);
+      filled[w] = 0;
+    }
+    load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
+  }
+
+  // Holding more than a few times what it started with, as it can when
+  // shared across deals; it doubles at 3/4 full and never shrinks.
+  bool Overgrown() const { return load_count > (3 << INIT_BITS); }
+
+  void ShowStatistics() const {
+    printf("--- Common Bounds Cache Statistics ---\n");
+    printf("lookups: %8d   probes: %8d (%.2f/lookup)         hits: %8d (%5.2f%%)\n", lookups,
+           lookup_probes, lookup_probes * 1.0 / lookups, hits, hits * 100.0 / lookups);
+    printf("updates: %8d   probes: %8d (%.2f/update)   overwrites: %8d (%5.2f%%)\n", updates,
+           update_probes, update_probes * 1.0 / updates, overwrites, overwrites * 100.0 / updates);
+    printf("entries: %8d   loaded: %8d (%5.2f%%)\n", size, load_count, load_count * 100.0 / size);
+
+    int recursive_load = 0;
+    for (int i = 0; i < size; ++i)
+      if (entries[i].hash != 0) {
+        recursive_load += entries[i].Size();
+        STATS(if (options.stats_level > 1) entries[i].Show());
+      }
+    if (recursive_load > load_count) printf("recursive load: %8d\n", recursive_load);
+  }
+
+  uint64_t Hash(uint64_t value) const { return value * HASH_MULTIPLIER; }
+  int Capacity() const { return size; }
+
+  const ShapeEntry* Lookup(uint64_t hash) const {
+    STATS(++lookups);
+    uint64_t index = hash >> (64 - bits);
+
+    // Most lookups resolve on the first slot; handle d = 0 outside the probe loop.
+    const ShapeEntry& first = entries[index];
+    if (first.hash == hash) {
+      STATS(++hits);
+      return &first;
+    }
+    if (first.hash == 0) return nullptr;
+    STATS(++lookup_probes);
+
+    // Linear probing benefits from hardware prefetch.
+    for (int d = 1;; ++d) {
+      const ShapeEntry& entry = entries[(index + d) & (size - 1)];
+      if (entry.hash == hash) {
+        STATS(++hits);
+        return &entry;
+      }
+      if (entry.hash == 0) break;
+      STATS(++lookup_probes);
+    }
+    return nullptr;
+  }
+
+  ShapeEntry* Update(uint64_t hash) {
+    if (load_count >= size * 3 / 4) Resize();
+
+    STATS(++updates);
+    uint64_t index = hash >> (64 - bits);
+
+    ShapeEntry& first = entries[index];
+    if (first.hash == hash) {
+      STATS(++overwrites);
+      return &first;
+    }
+    if (first.hash == 0) {
+      ++load_count;
+      MarkFilled(index);
+      first.Reset(hash);
+      return &first;
+    }
+    STATS(++update_probes);
+
+    for (int d = 1;; ++d) {
+      uint64_t slot = (index + d) & (size - 1);
+      ShapeEntry& entry = entries[slot];
+      if (entry.hash == hash) {
+        STATS(++overwrites);
+        return &entry;
+      }
+      if (entry.hash == 0) {
+        ++load_count;
+        MarkFilled(slot);
+        entry.Reset(hash);
+        return &entry;
+      }
+      STATS(++update_probes);
+    }
+  }
+
+ private:
+  int FilledWords() const { return size / 64; }
+  void MarkFilled(uint64_t slot) { filled[slot / 64] |= uint64_t(1) << (slot % 64); }
+
+  static ShapeEntry* NewEntries(int n) {
+    auto* e = static_cast<ShapeEntry*>(TableArena::Allocate(sizeof(ShapeEntry) * n));
+    for (int i = 0; i < n; ++i) {
+      new (&e[i]) ShapeEntry;
+      e[i].hash = 0;
+    }
+    return e;
+  }
+
+  static void DeleteEntries(ShapeEntry* e, int n) {
+    for (int i = 0; i < n; ++i) e[i].~ShapeEntry();
+    TableArena::Free(e);
+  }
+
+  __attribute__((noinline)) void Resize() {
+    ShapeEntry* old_entries = entries;
+    int old_size = size;
+
+    // Double cache size.
+    size = 1 << ++bits;
+    entries = NewEntries(size);
+    filled.reset(new uint64_t[FilledWords()]());
+
+    // Move entries in the old cache to the new cache.
+    load_count = 0;
+    for (int i = 0; i < old_size; ++i) {
+      uint64_t hash = old_entries[i].hash;
+      if (hash == 0) continue;
+      uint64_t index = hash >> (64 - bits);
+      for (int d = 0;; ++d) {
+        uint64_t slot = (index + d) & (size - 1);
+        ShapeEntry& entry = entries[slot];
+        if (entry.hash == 0) {
+          old_entries[i].MoveTo(entry);
+          ++load_count;
+          MarkFilled(slot);
+          break;
+        }
+      }
+    }
+    DeleteEntries(old_entries, old_size);
+  }
+
+  int bits;
+  int size;
+  ShapeEntry* entries;
+  // One bit per slot filled since the last Reset().
+  std::unique_ptr<uint64_t[]> filled;
+
+  mutable int load_count;
+  mutable int lookups, lookup_probes, hits;
+  mutable int updates, update_probes, overwrites;
+};
+
 // 2-way set-associative cache for move-ordering cut-off cards.
 // Each 8-byte Bucket holds two 32-bit Slots (way[0] = MRU, way[1] = LRU):
 //   bits 10..31 : 22-bit hash tag (h[47..26]), also supplies the next index bit on Grow()
@@ -1582,7 +1579,7 @@ class CutoffCache {
     printf("slots:   %8zu   loaded: %8zu (%5.2f%%)\n", slots, load, load * 100.0 / slots);
   }
 
-  HashT Hash(uint64_t value) const { return value * 0x9b8b4567327b23c7ULL; }
+  HashT Hash(uint64_t value) const { return value * HASH_MULTIPLIER; }
 
   int Lookup(HashT h, int pos) const {
     STATS(++lookups);
@@ -1661,7 +1658,7 @@ class CutoffCache {
   mutable int lookups = 0, hits = 0, updates = 0, overwrites = 0;
 };
 
-Cache<ShapeEntry> common_bounds_cache("Common Bounds Cache", 13);
+BoundsCache bounds_cache;
 CutoffCache cutoff_cache;
 
 struct Trick {
@@ -1823,9 +1820,9 @@ class Play {
     ComputeShape();
     trick->ComputeRelativeHands(hands);
 
-    const auto shape_hash = common_bounds_cache.Hash(trick->shape.Value());
-    const int saved_capacity = common_bounds_cache.Capacity();
-    auto* shape_entry = common_bounds_cache.Lookup(shape_hash);
+    const auto shape_hash = bounds_cache.Hash(trick->shape.Value());
+    const int saved_capacity = bounds_cache.Capacity();
+    auto* shape_entry = bounds_cache.Lookup(shape_hash);
     if (shape_entry) {
       auto pattern = Pattern::Lookup(shape_entry->patterns[seat_to_play], trick->relative_hands,
                                      beta - ns_tricks_won);
@@ -1856,9 +1853,9 @@ class Play {
     VERBOSE(ShowPattern("update", new_pattern, trick->shape));
     // Reuse the looked-up entry when the table hasn't resized during the search,
     // skipping a redundant hash probe on >95% of trick-start updates.
-    auto* new_shape_entry = shape_entry && common_bounds_cache.Capacity() == saved_capacity
+    auto* new_shape_entry = shape_entry && bounds_cache.Capacity() == saved_capacity
                                 ? const_cast<ShapeEntry*>(shape_entry)
-                                : common_bounds_cache.Update(shape_hash);
+                                : bounds_cache.Update(shape_hash);
     CHECK(new_shape_entry->hash == shape_hash);
 #ifdef _DEBUG
     new_shape_entry->shape = trick->shape;
@@ -2062,7 +2059,7 @@ class Play {
     ComputeShape();
     trick->ComputeRelativeHands(hands);
     if (auto* shape_entry =
-            common_bounds_cache.Lookup(common_bounds_cache.Hash(trick->shape.Value())))
+            bounds_cache.Lookup(bounds_cache.Hash(trick->shape.Value())))
       if (auto pattern = Pattern::Lookup(shape_entry->patterns[seat_to_play], trick->relative_hands,
                                          beta - ns_tricks_won)) {
         int lower = pattern->bounds.lower + ns_tricks_won;
@@ -3446,7 +3443,7 @@ Hands cached_hands;
 int cached_trump = -1;
 
 void ClearCaches() {
-  common_bounds_cache.Reset();
+  bounds_cache.Reset();
   VectorPool<Pattern>::Reset();
   cutoff_cache.Reset();
   cached_trump = -1;
@@ -3460,7 +3457,7 @@ void ClearCaches() {
 void UseCaches(const Hands& hands, int trump) {
   // Shared across deals, the caches would otherwise grow without end.
   const bool too_full = options.share_caches_across_deals &&
-                        (common_bounds_cache.Overgrown() || cutoff_cache.Overgrown());
+                        (bounds_cache.Overgrown() || cutoff_cache.Overgrown());
   if (cached_trump != -1 &&
       (too_full ||
        !((hands.Equals(cached_hands) || options.share_caches_across_deals) &&
@@ -3486,7 +3483,7 @@ void Solve(const Deal& deal, const std::vector<int>& trumps, const std::vector<i
       int ns_tricks = MemoryEnhancedTestDriver(search, num_tricks, guess_tricks);
       guess_tricks = std::min(ns_tricks + 1, TOTAL_TRICKS);
       if (options.stats_level) {
-        common_bounds_cache.ShowStatistics();
+        bounds_cache.ShowStatistics();
         cutoff_cache.ShowStatistics();
         VectorPool<Pattern>::ShowStatistics();
       }
