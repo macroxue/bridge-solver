@@ -702,8 +702,8 @@ class Cache {
   using HashT = decltype(Entry::hash);
 
   Cache(const char* name, int bits)
-      : cache_name(name), bits(bits), size(1 << bits), entries(NewEntries(size)),
-        filled(new uint64_t[FilledWords()]()) {
+      : cache_name(name), initial_bits(bits), bits(bits), size(1 << bits),
+        entries(NewEntries(size)), filled(new uint64_t[FilledWords()]()) {
     for (int i = 0; i < size; ++i) entries[i].hash = 0;
     Reset();
   }
@@ -720,6 +720,10 @@ class Cache {
     }
     load_count = lookups = lookup_probes = hits = updates = update_probes = overwrites = 0;
   }
+
+  // Holding more than a few times what it started with, as it can when
+  // shared across deals; it doubles at 3/4 full and never shrinks.
+  bool Overgrown() const { return load_count > (3 << initial_bits); }
 
   void ShowStatistics() const {
     printf("--- %s Statistics ---\n", cache_name);
@@ -852,6 +856,7 @@ class Cache {
   }
 
   const char* cache_name;
+  const int initial_bits;
   int bits;
   int size;
   Entry* entries;
@@ -3278,13 +3283,19 @@ void ClearCaches() {
   cached_trump = -1;
 }
 
-// Keeps the caches while searches stay on the same deal and trump,
-// and clears them otherwise. Empty caches aren't cleared again: the
-// PGO training run must reset them as often as before, or Vector::clear()'s
-// profile shifts and SearchWithCache() gets ~1% slower.
+// Keeps the caches while searches stay on the same deal (or any deal, with
+// options.share_caches_across_deals) and trump, and clears them otherwise.
+// Empty caches aren't cleared again: the PGO training run must reset them as
+// often as before, or Vector::clear()'s profile shifts and SearchWithCache()
+// gets ~1% slower.
 void UseCaches(const Hands& hands, int trump) {
+  // Shared across deals, the caches would otherwise grow without end.
+  const bool too_full = options.share_caches_across_deals &&
+                        (common_bounds_cache.Overgrown() || cutoff_cache.Overgrown());
   if (cached_trump != -1 &&
-      !(hands.Equals(cached_hands) && trump == cached_trump))
+      (too_full ||
+       !((hands.Equals(cached_hands) || options.share_caches_across_deals) &&
+         trump == cached_trump)))
     ClearCaches();
   cached_hands = hands;
   cached_trump = trump;
@@ -3374,6 +3385,18 @@ class PlaySequence {
     return MemoryEnhancedTestDriver(search, num_tricks, guess_ns_tricks);
   }
 
+  bool Reaches(int card, int ns_tricks) {
+    if (played_cards.size() >= last_trick)
+      return min_max.play(last_trick).CollectLastTrick().first >= ns_tricks;
+    if (ns_tricks <= 0) return true;
+    if (ns_tricks > num_tricks) return false;
+    auto& play = min_max.play(played_cards.size());
+    play.PlayCard(card);
+    auto [result, _] = play.NextPlay().Search(ns_tricks);
+    play.UnplayCard();
+    return result >= ns_tricks;
+  }
+
  private:
   MinMax min_max;
   const int num_tricks;
@@ -3397,4 +3420,16 @@ int SolvePlay(const Deal& deal, int trump, int lead_seat, const std::vector<int>
   if (guess_ns_tricks == -1) guess_ns_tricks = GuessTricks(hands, trump);
   return PlaySequence(hands, trump, lead_seat, earlier_cards)
       .SolvePlay(played_cards.back(), guess_ns_tricks);
+}
+
+void ReachPlays(const Deal& deal, int trump, int lead_seat, const std::vector<int>& played_cards,
+                int ns_tricks, bool from_lowest, const std::function<bool(int, bool)>& visit) {
+  Hands hands = ToHands(deal);
+  assert(played_cards.size() < size_t(4 * hands.num_tricks()));
+  UseCaches(hands, trump);
+  PlaySequence sequence(hands, trump, lead_seat, played_cards);
+  auto cards = sequence.GetPosition().playable_cards;
+  if (from_lowest) std::reverse(cards.begin(), cards.end());
+  for (int card : cards)
+    if (!visit(card, sequence.Reaches(card, ns_tricks))) break;
 }

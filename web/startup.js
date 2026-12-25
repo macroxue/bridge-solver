@@ -5,7 +5,7 @@
 // Solve/solve_plays run in `worker`; Shuffle runs across a pool of
 // `shuffleWorkers`, each its own wasm instance/memory, so a batch's rounds
 // run across the machine's cores in parallel instead of one at a time.
-const worker = new Worker('worker.js?v=cfe86c27');
+const worker = new Worker('worker.js?v=6115ecb6');
 // hardwareConcurrency counts logical (SMT) threads; solving is CPU/cache-
 // bound, and README.md's own multi-core benchmark shows SMT buys almost
 // nothing for it (8 physical cores -> 16 SMT threads only takes the
@@ -19,7 +19,7 @@ const workersParam = parseInt(new URLSearchParams(location.search).get('workers'
 const SHUFFLE_WORKER_COUNT = workersParam > 0 ? workersParam
   : Math.max(1, Math.floor((navigator.hardwareConcurrency || 4) / 2));
 const shuffleWorkers =
-  Array.from({ length: SHUFFLE_WORKER_COUNT }, () => new Worker('shuffle-worker.js?v=bb9fa02e'));
+  Array.from({ length: SHUFFLE_WORKER_COUNT }, () => new Worker('shuffle-worker.js?v=081c8bf4'));
 
 worker.onmessage = onSolverMessage;
 shuffleWorkers.forEach((shuffleWorker, workerIndex) => {

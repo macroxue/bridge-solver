@@ -192,10 +192,108 @@ void TestEnding() {
   assert(plays == "HK:+1 HT:+0 DJ:+0 D2:+0 CK:+0 ");
 }
 
+// reach_plays() against solve_plays(): each card reaches the target when its
+// diff is +0 or more, and with `stop` the scan from the lowest card ends at
+// the first card of the outcome wanted.
+void CheckReach(const std::string& west, const std::string& north, const std::string& east,
+                const std::string& south, int target, int trump, int lead_seat, const std::string& played) {
+  auto parse = [](const std::string& s) {
+    std::vector<std::pair<std::string, int>> cards;
+    std::smatch m;
+    std::regex re("(\\w\\w):([-+]?\\d+)");
+    for (auto it = s.cbegin(); std::regex_search(it, s.cend(), m, re); it = m.suffix().first)
+      cards.emplace_back(m[1], std::stoi(m[2]));
+    return cards;
+  };
+  auto exact = parse(solve_plays(west, north, east, south, target, trump, lead_seat, played));
+  auto reach = parse(reach_plays(west, north, east, south, target, trump, lead_seat, played, -1));
+  assert(exact.size() == reach.size());
+  for (size_t i = 0; i < exact.size(); ++i) {
+    assert(exact[i].first == reach[i].first);
+    assert((exact[i].second >= 0) == (reach[i].second == 1));
+  }
+  for (int stop : {0, 1}) {
+    auto scan =
+        parse(reach_plays(west, north, east, south, target, trump, lead_seat, played, stop));
+    // From the lowest: the exact list backwards, up to the first hit.
+    size_t expected = 0;
+    while (expected < exact.size() && (exact[exact.size() - 1 - expected].second >= 0) != (stop == 1)) ++expected;
+    if (expected < exact.size()) ++expected;
+    assert(scan.size() == expected);
+    for (size_t i = 0; i < scan.size(); ++i) assert(scan[i].first == exact[exact.size() - 1 - i].first);
+  }
+}
+
+void TestReach() {
+  std::string west("♠ 7 ♥ QJ7542 ♦ JT974 ♣ A");
+  std::string north("♠ T9852 ♥ KT83 ♦ 862 ♣ 6");
+  std::string east("♠ AKJ4 ♥ 9 ♦ AK5 ♣ Q7542");
+  std::string south("♠ Q63 ♥ A6 ♦ Q3 ♣ KJT983");
+  // E/W declaring, at, below and above what they make.
+  for (int target : {8, 9, 10}) {
+    CheckReach(west, north, east, south, target, NOTRUMP, SOUTH, "");
+    CheckReach(west, north, east, south, target, NOTRUMP, SOUTH, "CJ");
+    CheckReach(west, north, east, south, target, NOTRUMP, SOUTH, "CJCAC6");
+  }
+  // N/S declaring.
+  for (int target : {3, 4, 5}) CheckReach(west, north, east, south, target, SPADE, WEST, "");
+  // Alternating with another deal, keeping the caches across deals.
+  std::string west2("♠ 4 ♥ QJ7542 ♦ JT974 ♣ A");
+  std::string east2("♠ AKJ7 ♥ 9 ♦ AK5 ♣ Q7542");
+  options.share_caches_across_deals = true;
+  for (int round = 0; round < 2; ++round) {
+    for (int target : {8, 9, 10}) {
+      CheckReach(west, north, east, south, target, NOTRUMP, SOUTH, "CJ");
+      CheckReach(west2, north, east2, south, target, NOTRUMP, SOUTH, "CJ");
+    }
+  }
+  options.share_caches_across_deals = false;
+  puts("reach_plays: ok");
+}
+
+// solve_play() against solve_plays(): each card's diff matches.
+void CheckSolvePlay(const std::string& west, const std::string& north, const std::string& east,
+                    const std::string& south, int target, int trump, int lead_seat,
+                    const std::string& played) {
+  auto parse = [](const std::string& s) {
+    std::vector<std::pair<std::string, int>> cards;
+    std::smatch m;
+    std::regex re("(\\w\\w):([-+]?\\d+)");
+    for (auto it = s.cbegin(); std::regex_search(it, s.cend(), m, re); it = m.suffix().first)
+      cards.emplace_back(m[1], std::stoi(m[2]));
+    return cards;
+  };
+  for (const auto& [card, diff] :
+       parse(solve_plays(west, north, east, south, target, trump, lead_seat, played)))
+    assert(solve_play(west, north, east, south, target, trump, lead_seat, played, card) == diff);
+}
+
+void TestSolvePlay() {
+  std::string west("♠ 7 ♥ QJ7542 ♦ JT974 ♣ A");
+  std::string north("♠ T9852 ♥ KT83 ♦ 862 ♣ 6");
+  std::string east("♠ AKJ4 ♥ 9 ♦ AK5 ♣ Q7542");
+  std::string south("♠ Q63 ♥ A6 ♦ Q3 ♣ KJT983");
+  // Both sides declaring, at, below and above what they make.
+  for (int target : {8, 9, 10}) {
+    CheckSolvePlay(west, north, east, south, target, NOTRUMP, SOUTH, "");
+    CheckSolvePlay(west, north, east, south, target, NOTRUMP, SOUTH, "CJ");
+    CheckSolvePlay(west, north, east, south, target, NOTRUMP, SOUTH, "CJCAC6");
+  }
+  CheckSolvePlay(west, north, east, south, 4, SPADE, WEST, "");
+  CheckSolvePlay(west, north, east, south, 9, HEART, WEST, "");
+  // The 6-card ending, South and East on lead.
+  std::string w("- Q76 Q95 - "), n("- AJ K86 7 "), e("- KT JT2 K "), s("53 4 A7 J ");
+  CheckSolvePlay(w, n, e, s, 0, SPADE, SOUTH, "");
+  CheckSolvePlay(w, n, e, s, 5, SPADE, EAST, "");
+  puts("solve_play: ok");
+}
+
 int main(int argc, char *argv[]) {
   Test1();
   Test2();
   TestDifferentContracts();
   TestEnding();
+  TestReach();
+  TestSolvePlay();
   return 0;
 }

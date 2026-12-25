@@ -19,6 +19,12 @@ struct Options {
   int guess_tricks = -1;             // N/S tricks to try first; -1 guesses from the hands.
   int displaying_depth = -1;         // _DEBUG builds trace the search to this depth.
   int stats_level = 0;               // Show search and cache statistics after each search.
+  // Keep the caches when searches move to another deal, for many searches
+  // alternating among deals of the same trump: what the caches hold is
+  // rank-relative, so it holds on any deal, and clearing them each time
+  // would cost more than most such searches. They're still cleared once
+  // they've grown a few times over.
+  bool share_caches_across_deals = false;
 };
 extern Options options;
 
@@ -87,5 +93,14 @@ Position GetPosition(const Deal& deal, int trump, int lead_seat,
 // same.
 int SolvePlay(const Deal& deal, int trump, int lead_seat, const std::vector<int>& played_cards,
               int guess_ns_tricks = -1);
+
+// For each card playable after `played_cards`, one of each group of
+// equivalent cards, calls `visit(card, ns_reach)`, `ns_reach` being whether
+// N/S take at least `ns_tricks` at the end of the deal when both sides play
+// their best after the card: one zero-window search each, much cheaper than
+// SolvePlay()'s count when only a target matters. In GetPosition()'s order,
+// or from the lowest card; stops when `visit` returns false.
+void ReachPlays(const Deal& deal, int trump, int lead_seat, const std::vector<int>& played_cards,
+                int ns_tricks, bool from_lowest, const std::function<bool(int, bool)>& visit);
 
 #endif  // SOLVER_H
