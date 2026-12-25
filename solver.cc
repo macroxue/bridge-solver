@@ -749,6 +749,8 @@ class Cache {
     return HashT((value * 0x9b8b4567327b23c7ULL) >> (64 - BitSize(HashT(0))));
   }
 
+  int Capacity() const { return size; }
+
   const Entry* Lookup(HashT hash) const {
     STATS(++lookups);
     uint64_t index = hash >> (BitSize(hash) - bits);
@@ -1669,6 +1671,7 @@ class Play {
     trick->ComputeRelativeHands(hands);
 
     const auto shape_hash = common_bounds_cache.Hash(trick->shape.Value());
+    const int saved_capacity = common_bounds_cache.Capacity();
     auto* shape_entry = common_bounds_cache.Lookup(shape_hash);
     if (shape_entry) {
       auto pattern = Pattern::Lookup(shape_entry->patterns[seat_to_play], trick->relative_hands,
@@ -1698,7 +1701,12 @@ class Play {
                             PackBits(pattern_cards.Value(), trick->all_cards.Value())),
                         bounds);
     VERBOSE(ShowPattern("update", new_pattern, trick->shape));
-    auto* new_shape_entry = common_bounds_cache.Update(shape_hash);
+    // Reuse the looked-up entry when the table hasn't resized during the search,
+    // skipping a redundant hash probe on >95% of trick-start updates.
+    auto* new_shape_entry = shape_entry && common_bounds_cache.Capacity() == saved_capacity
+                                ? const_cast<ShapeEntry*>(shape_entry)
+                                : common_bounds_cache.Update(shape_hash);
+    CHECK(new_shape_entry->hash == shape_hash);
 #ifdef _DEBUG
     new_shape_entry->shape = trick->shape;
 #endif
