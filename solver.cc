@@ -605,11 +605,11 @@ class RelativeHands {
 
 // On 32-bit targets (including WebAssembly), a char* fits directly in a 32-bit
 // Pattern::child_offset, so slabs are allocated on demand from the heap with no
-// upfront arena reservation. On 64-bit Linux/macOS, initial cache tables (1 MB)
-// and all VectorPool slabs share one 2 MB-aligned, THP-backed 4 GiB mmap arena
-// (zero physical pages until touched): typical deals stay on the first 2 MB
-// huge page, while larger deals grow seamlessly across 4 GiB with 32-bit
-// 4-byte-unit offsets from Base().
+// upfront arena reservation. On 64-bit Linux/macOS, initial cache tables
+// (1.5 MB) and all VectorPool slabs share one 2 MB-aligned, THP-backed 4 GiB
+// mmap arena (zero physical pages until touched): typical deals stay on the
+// first 2 MB huge page, while larger deals grow seamlessly across 4 GiB with
+// 32-bit 4-byte-unit offsets from Base().
 class TableArena {
  public:
 #if defined(__EMSCRIPTEN__) || UINTPTR_MAX <= 0xffffffffu
@@ -1315,7 +1315,7 @@ static constexpr uint64_t HASH_MULTIPLIER = 0x9b8b4567327b23c7ULL;
 // Open-addressed cache for trick-start shape bounds (ShapeEntry).
 class BoundsCache {
  public:
-  static constexpr int INIT_BITS = 13;
+  static constexpr int INIT_BITS = 14;
 
   BoundsCache()
       : bits(INIT_BITS),
