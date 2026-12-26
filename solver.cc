@@ -3086,7 +3086,10 @@ class Play {
       return my_winners;
     }
     // If partner has no small cards, treat one winner as a small card.
-    if (pd_winners == pd_suit.Size()) --pd_winners;
+    if (pd_winners == pd_suit.Size()) {
+      --pd_winners;
+      pd_rw.Remove(pd_suit.Bottom());
+    }
     used_rw = my_rw.Union(pd_rw);
     return std::min(my_suit.Size(), my_winners + pd_winners);
   }
